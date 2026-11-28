@@ -2,6 +2,7 @@ import type { WithId } from 'mongodb';
 import type { PlayersRepository } from './players.repository.js';
 import { PterodactylClient } from '../servers/pterodactyl.client.js';
 import { ServersRepository } from '../servers/servers.repository.js';
+import { maskPlayer, PrivateSetsCache, withoutKeys, type GateDocLike } from '../servers/private.js';
 import { bifrostStateManager } from '../../plugins/bifrost/state-manager.js';
 import { binaryToUuid, uuidToBinary } from '../../shared/utils/uuid.js';
 import { AppError, NotFoundError } from '../../shared/errors/index.js';
@@ -67,24 +68,36 @@ function toPlayerDto(doc: WithId<PlayerDocument>, online: boolean, currentServer
   };
 }
 
+type ServersReader = Pick<ServersRepository, 'findByTag'> & { findAll(): Promise<GateDocLike[]> };
+
 export class PlayersService {
   private readonly pterodactyl = new PterodactylClient();
-  private readonly serversRepo = new ServersRepository();
+  private readonly privateSets: PrivateSetsCache;
 
-  constructor(private readonly repo: PlayersRepository) {}
+  constructor(
+    private readonly repo: PlayersRepository,
+    private readonly serversRepo: ServersReader = new ServersRepository(),
+  ) {
+    this.privateSets = new PrivateSetsCache(() => this.serversRepo.findAll());
+  }
 
   // ── Online Players ──────────────────────────────────────────────────
 
-  getOnlinePlayers(): Record<string, OnlinePlayerDto[]> {
-    return bifrostStateManager.getOnlinePlayers();
+  /** An anonymous caller gets no private server and none of its players. */
+  async getOnlinePlayers(authenticated = true): Promise<Record<string, OnlinePlayerDto[]>> {
+    const all = bifrostStateManager.getOnlinePlayers();
+    if (authenticated) return all;
+    return withoutKeys(all, (await this.privateSets.get()).tags);
   }
 
   // ── Individual Player ─────────────────────────────────────────────
 
-  async getPlayer(nick: string): Promise<PlayerDto> {
+  async getPlayer(nick: string, authenticated = true): Promise<PlayerDto> {
     const doc = await this.requirePlayer(nick);
     const info = bifrostStateManager.getPlayerInfo(doc.username);
-    return toPlayerDto(doc, !!info, info?.server ?? null, info ? { ping: info.ping } : null);
+    const dto = toPlayerDto(doc, !!info, info?.server ?? null, info ? { ping: info.ping } : null);
+    if (authenticated) return dto;
+    return maskPlayer(dto, doc.leave_dates, await this.privateSets.get());
   }
 
   // ── Search ────────────────────────────────────────────────────────

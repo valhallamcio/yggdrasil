@@ -13,14 +13,14 @@ import type {
 export class PlayersController {
   constructor(private readonly service: PlayersService) {}
 
-  list = async (_req: Request, res: Response): Promise<void> => {
-    const data = this.service.getOnlinePlayers();
+  list = async (req: Request, res: Response): Promise<void> => {
+    const data = await this.service.getOnlinePlayers(req.authenticated ?? false);
     res.json({ data });
   };
 
   getOne = async (req: Request, res: Response): Promise<void> => {
     const { nick } = req.params as unknown as PlayerParams;
-    const data = await this.service.getPlayer(nick);
+    const data = await this.service.getPlayer(nick, req.authenticated ?? false);
     res.json({ data });
   };
 
