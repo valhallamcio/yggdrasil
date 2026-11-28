@@ -4,6 +4,7 @@ import type { PlayersService } from '../players/players.service.js';
 import { PterodactylClient } from './pterodactyl.client.js';
 import { pterodactylWsManager } from './pterodactyl-ws.manager.js';
 import { NotFoundError } from '../../shared/errors/index.js';
+import { isPrivateServer } from './private.js';
 import type {
   ServerDocument,
   ServerDto,
@@ -36,6 +37,7 @@ function toServerDto(doc: WithId<ServerDocument>): ServerDto {
     modpackID: doc.modpackID,
     group: typeof doc.group === 'string' ? doc.group : '',
     instanceNumber: typeof doc.instanceNumber === 'number' && Number.isFinite(doc.instanceNumber) ? doc.instanceNumber : 0,
+    isPrivate: isPrivateServer(doc),
   };
 }
 
@@ -78,7 +80,7 @@ export class ServersService {
     if (!authenticated) {
       const seenTags = new Set<string>();
       return docs
-        .filter((d) => !d.early_access)
+        .filter((d) => !d.early_access && !isPrivateServer(d))
         .filter((d) => {
           if (seenTags.has(d.tag)) return false;
           seenTags.add(d.tag);
@@ -116,7 +118,8 @@ export class ServersService {
   async getServer(tag: string, authenticated: boolean): Promise<ServerWithStatsDto | ServerPublicDto> {
     const doc = await this.requireServer(tag);
 
-    if (!authenticated && doc.early_access) {
+    // A private server answers an anonymous caller like a tag nobody registered.
+    if (!authenticated && (doc.early_access || isPrivateServer(doc))) {
       throw new NotFoundError('Server', tag);
     }
 

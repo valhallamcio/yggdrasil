@@ -34,6 +34,8 @@ export interface ServerDocument {
   group?: string;
   /** Bifrost instance number within the group (1, 2, ...). */
   instanceNumber?: number;
+  /** Bifrost server-matcher gate. Kind `allowlist` makes the server private (private.ts). */
+  accessGate?: { kind?: string; uuids?: string[] } | null;
 }
 
 export interface ShardDocument {
@@ -109,6 +111,8 @@ export interface ServerDto {
   group: string;
   /** Instance number within the group, 0 when unset. */
   instanceNumber: number;
+  /** Bifrost made it private (accessGate kind `allowlist`). Keyed callers hide it themselves. */
+  isPrivate: boolean;
 }
 
 export interface ServerWithStatsDto extends ServerDto {
