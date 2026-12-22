@@ -56,6 +56,11 @@ export class ServersRepository {
     return this.servers.findOne({ tag });
   }
 
+  /** Bounded, so a caller that must act on a failed read gets the error within seconds. */
+  async findByServerId(serverId: string): Promise<WithId<ServerDocument> | null> {
+    return this.servers.findOne({ serverId }, { timeoutMS: 5_000 });
+  }
+
   async updateByTag(tag: string, fields: Record<string, unknown>): Promise<boolean> {
     const result = await this.servers.updateMany({ tag }, { $set: fields });
     return result.matchedCount > 0;

@@ -4,6 +4,7 @@ import type { Server as HttpServer } from 'node:http';
 import { config } from '../../config/index.js';
 import { eventBus } from '../../core/event-bus/index.js';
 import { logger } from '../../core/logger/index.js';
+import { ServersRepository } from '../../domains/servers/servers.repository.js';
 import { AnnouncementsMirror, resolveMirrorDbName, type MirrorMessage } from './announcements-mirror.js';
 
 // discord.js is an optional dependency — install with: npm install discord.js
@@ -36,6 +37,8 @@ export class DiscordPlugin implements Plugin {
   private client: any;
   private readonly webhookCache = new Map<string, CachedWebhook>();
   private readonly crashLoopServers = new Set<string>();
+
+  constructor(private readonly servers: Pick<ServersRepository, 'findByServerId'> = new ServersRepository()) {}
 
   async init(_app: Express, _server: HttpServer): Promise<void> {
     if (!config.DISCORD_TOKEN) {
@@ -81,7 +84,7 @@ export class DiscordPlugin implements Plugin {
     });
 
     // Subscribe to server crash/recovery events
-    eventBus.on('server.crashed', ({ server, serverName, previousState, currentState, reason }) => {
+    eventBus.on('server.crashed', ({ server, serverName, previousState, currentState, reason, serverId }) => {
       const channelId = config.DISCORD_SERVER_STATUS_CHANNEL_ID;
       if (!channelId) return;
       if (this.crashLoopServers.has(server)) return;
@@ -104,23 +107,23 @@ export class DiscordPlugin implements Plugin {
       );
 
       // Public channel: generic, friendly wording (no internal state leak).
-      this.postPublic(`⚠️ **${serverName}** went offline unexpectedly. We're on it!`, server);
+      void this.postPublic(`⚠️ **${serverName}** went offline unexpectedly. We're on it!`, server, serverId);
     });
 
-    eventBus.on('server.recovered', ({ server, serverName }) => {
+    eventBus.on('server.recovered', ({ server, serverName, serverId }) => {
       const channelId = config.DISCORD_SERVER_STATUS_CHANNEL_ID;
       if (channelId && !this.crashLoopServers.has(server)) {
         void this.sendMessage(channelId, `**${serverName}** (\`${server}\`) is back online.`);
       }
-      this.postPublic(`🟢 **${serverName}** is back online.`, server);
+      void this.postPublic(`🟢 **${serverName}** is back online.`, server, serverId);
     });
 
-    eventBus.on('server.started', ({ server, serverName }) => {
-      this.postPublic(`🟢 **${serverName}** is now online!`, server);
+    eventBus.on('server.started', ({ server, serverName, serverId }) => {
+      void this.postPublic(`🟢 **${serverName}** is now online!`, server, serverId);
     });
 
-    eventBus.on('server.stopped', ({ server, serverName }) => {
-      this.postPublic(`🔴 **${serverName}** has been stopped.`, server);
+    eventBus.on('server.stopped', ({ server, serverName, serverId }) => {
+      void this.postPublic(`🔴 **${serverName}** has been stopped.`, server, serverId);
     });
 
     eventBus.on('server.crash-loop.started', ({ server, serverName, crashCount }) => {
@@ -181,12 +184,15 @@ export class DiscordPlugin implements Plugin {
   /**
    * Posts a friendly, branded announcement to the public server-status channel.
    * Suppressed during a crash loop (same `crashLoopServers` guard as the staff
-   * path) so a flapping server doesn't spam the public channel.
+   * path) so a flapping server doesn't spam the public channel. An unreleased
+   * server gets no public post.
    */
-  private postPublic(content: string, serverTag: string): void {
+  private async postPublic(content: string, serverTag: string, serverId?: string): Promise<void> {
     const channelId = config.DISCORD_SERVER_STATUS_PUBLIC_CHANNEL_ID;
     if (!channelId) return;
+    // Before the await: the crash that starts a loop is still posted.
     if (this.crashLoopServers.has(serverTag)) return;
+    if (await this.isUnreleased(serverId)) return;
     // Distinct identity for status posts; avatar falls back to the generic
     // webhook avatar / bot avatar inside sendWebhook when unset.
     void this.sendWebhook(channelId, {
@@ -194,6 +200,21 @@ export class DiscordPlugin implements Plugin {
       username: config.DISCORD_SERVER_STATUS_WEBHOOK_USERNAME,
       avatarURL: config.DISCORD_SERVER_STATUS_WEBHOOK_AVATAR_URL,
     });
+  }
+
+  /**
+   * A hidden build before its launch. Read at each event, because the launch
+   * removes the field, and by serverId, because servers can share a tag. An
+   * unknown server or a failed read counts as released: an outage never goes quiet.
+   */
+  private async isUnreleased(serverId: string | undefined): Promise<boolean> {
+    if (!serverId) return false;
+    try {
+      return (await this.servers.findByServerId(serverId))?.unreleased === true;
+    } catch (err) {
+      logger.warn({ err, serverId }, 'Could not read the unreleased flag, posting publicly');
+      return false;
+    }
   }
 
   async sendMessage(channelId: string, content: string): Promise<void> {

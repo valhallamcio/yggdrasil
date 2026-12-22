@@ -36,6 +36,8 @@ export interface ServerDocument {
   instanceNumber?: number;
   /** Bifrost server-matcher gate. Kind `allowlist` makes the server private (private.ts). */
   accessGate?: { kind?: string; uuids?: string[] } | null;
+  /** Hidden build before its launch: no public status posts. The launch removes the field. */
+  unreleased?: boolean;
 }
 
 export interface ShardDocument {
