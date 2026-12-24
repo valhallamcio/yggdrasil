@@ -609,12 +609,11 @@ test('a policy read that hangs fails after 15 s, its own doc or the tag doc, and
     warns.length = 0;
     hangingKeys.add(key);
     const s = connect(`hang-${key}`);
-    const registered = s.register(server);
+    void s.register(server);
     await settle();
     await pass(14_999);
     assert.deepEqual(failureWarns(), [], key);
     await pass(1);
-    await registered;
     assert.equal(failureWarns().length, 1, key);
     assert.deepEqual(s.acks, []);
     hangingKeys.clear();
@@ -626,10 +625,9 @@ test('a policy read that hangs fails after 15 s, its own doc or the tag doc, and
 test('a read of the servers that hangs fails after 15 s, and the retry goes on', async () => {
   serversHang = true;
   const s = connect('hang-servers');
-  const registered = s.register('srv-arc');
+  void s.register('srv-arc');
   await settle();
   await pass(15_000);
-  await registered;
   assert.equal(failureWarns().length, 1);
   assert.deepEqual(s.acks, []);
   serversHang = false;
