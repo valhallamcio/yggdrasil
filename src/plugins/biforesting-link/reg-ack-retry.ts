@@ -8,6 +8,9 @@ export interface AckRetry {
   timer: NodeJS.Timeout | null;
 }
 
+/** A read for a reg_ack that hangs counts as failed after this, so the retry goes on. */
+export const READ_LIMIT_MS = 15_000;
+
 const FIRST_PAUSE_MS = 1_000;
 const MAX_PAUSE_MS = 30_000;
 /** Up to this part of a pause is cut at random, so servers that failed together ask apart. */

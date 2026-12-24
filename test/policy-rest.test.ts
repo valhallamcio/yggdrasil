@@ -24,6 +24,8 @@ let docs: Map<string, Doc>;
 let policyDown: boolean;
 let serversDown: boolean;
 let writes: number;
+/** The database goes away right after the next write. */
+let downAfterWrite: boolean;
 
 const fakePolicyDb = {
   collection: () => ({
@@ -32,9 +34,12 @@ const fakePolicyDb = {
       if (policyDown) throw new Error('server selection timed out');
       return docs.get(q.instanceKey) ?? null;
     },
-    updateOne: async (q: { instanceKey: string }, u: { $set: object; $setOnInsert: object }) => {
+    findOneAndUpdate: async (q: { instanceKey: string }, u: { $set: object; $setOnInsert: object }) => {
       writes++;
-      docs.set(q.instanceKey, { ...u.$setOnInsert, ...docs.get(q.instanceKey), ...u.$set, instanceKey: q.instanceKey });
+      const doc = { ...u.$setOnInsert, ...docs.get(q.instanceKey), ...u.$set, instanceKey: q.instanceKey };
+      docs.set(q.instanceKey, doc);
+      policyDown = downAfterWrite;
+      return doc;
     },
   }),
 } as unknown as Db;
@@ -64,6 +69,7 @@ beforeEach(async () => {
   policyDown = false;
   serversDown = false;
   writes = 0;
+  downAfterWrite = false;
   // An empty cache of the servers, as after a start of Yggdrasil.
   resolver.setSource(async () => []);
   await resolver.resolve('nobody');
@@ -90,6 +96,8 @@ function assertUnavailable(res: { status: number; json: Record<string, any> }, w
   assert.equal(res.json['error'].code, 'UNAVAILABLE');
   assert.match(res.json['error'].message, what);
   assert.doesNotMatch(res.json['error'].message, /unknown server/i);
+  assert.deepEqual(Object.keys(res.json['error']), ['code', 'message']);
+  assert.doesNotMatch(JSON.stringify(res.json), /server selection/, 'the database error stays in the log');
 }
 
 test('policy GET: the stored policy', async () => {
@@ -150,4 +158,12 @@ test('policy PUT: a known server is written', async () => {
   assert.equal(status, 200);
   assert.deepEqual([json['data'].enabledFeatures, json['data'].enabledFixes], [0x410, ['mod-fix-b']]);
   assert.equal(writes, 1);
+});
+
+test('policy PUT: 200 with what was written when the database goes away right after the write', async () => {
+  downAfterWrite = true;
+  const { status, json } = await call('PUT', 'srv-arc', { enabledFixes: [] });
+  assert.equal(status, 200);
+  assert.deepEqual([json['data'].enabledFeatures, json['data'].enabledFixes, json['data'].reAcked], [0x410, [], false]);
+  assert.deepEqual(docs.get('arc')?.['enabledFixes'], []);
 });

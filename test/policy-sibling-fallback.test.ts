@@ -38,10 +38,10 @@ const fakePolicyDb = {
   collection: () => ({
     createIndex: async () => 'instanceKey_1',
     findOne: async (q: { instanceKey: string }) => docs.get(q.instanceKey) ?? null,
-    updateOne: async (q: { instanceKey: string }, u: { $set: object; $setOnInsert: object }) => {
-      const cur = docs.get(q.instanceKey);
-      if (cur) Object.assign(cur, u.$set);
-      else docs.set(q.instanceKey, { ...u.$setOnInsert, ...u.$set, instanceKey: q.instanceKey });
+    findOneAndUpdate: async (q: { instanceKey: string }, u: { $set: object; $setOnInsert: object }) => {
+      const doc = { ...u.$setOnInsert, ...docs.get(q.instanceKey), ...u.$set, instanceKey: q.instanceKey };
+      docs.set(q.instanceKey, doc);
+      return doc;
     },
   }),
 } as unknown as Db;

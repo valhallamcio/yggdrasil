@@ -1,6 +1,7 @@
 import type { Collection, Db } from 'mongodb';
 import { getDb } from '../../core/database/client.js';
 import { logger } from '../../core/logger/index.js';
+import { READ_LIMIT_MS } from './reg-ack-retry.js';
 
 /**
  * Per-server link feature policy, keyed by instanceKey — the authoritative source for what a
@@ -142,12 +143,12 @@ function policyOf(doc: LinkPolicyDoc): Omit<LinkPolicyDoc, 'instanceKey'> {
   };
 }
 
-/** The key's own doc, else its tag doc. Null when neither exists. Throws on a DB problem. */
+/** The key's own doc, else its tag doc. Null when neither exists. Throws on a DB problem and on a read that hangs. */
 async function findEffective(instanceKey: string): Promise<LinkPolicyDoc | null> {
-  const own = await policiesCol().findOne({ instanceKey });
+  const own = await policiesCol().findOne({ instanceKey }, { timeoutMS: READ_LIMIT_MS });
   if (own) return own;
   const parent = inheritedKey(instanceKey);
-  return parent ? policiesCol().findOne({ instanceKey: parent }) : null;
+  return parent ? policiesCol().findOne({ instanceKey: parent }, { timeoutMS: READ_LIMIT_MS }) : null;
 }
 
 /** A policy and the key of the doc it came from: the key itself, its tag, or null for ZERO. */
@@ -183,7 +184,8 @@ export async function getPolicy(instanceKey: string): Promise<Omit<LinkPolicyDoc
 
 /**
  * Upsert a key's own doc. A new grouped key starts from its tag doc (or ZERO), so a write of
- * one field keeps the grant the key inherited until then.
+ * one field keeps the grant the key inherited until then. The write itself gives the stored doc, so
+ * a write that worked never ends as an error because a read after it failed.
  */
 export async function setPolicy(
   instanceKey: string,
@@ -200,8 +202,7 @@ export async function setPolicy(
       ...Object.fromEntries(Object.entries(seed).filter(([k]) => !(k in fields))),
     },
   };
-  await policiesCol().updateOne({ instanceKey }, update, { upsert: true });
-  const doc = await policiesCol().findOne({ instanceKey });
+  const doc = await policiesCol().findOneAndUpdate({ instanceKey }, update, { upsert: true, returnDocument: 'after' });
   if (!doc) throw new Error('policy upsert failed');
   return doc;
 }

@@ -4,8 +4,10 @@ import assert from 'node:assert/strict';
 import type { Request, Response } from 'express';
 import { ObjectId, type Db } from 'mongodb';
 
+import { eventBus } from '../src/core/event-bus/index.ts';
 import { logger } from '../src/core/logger/index.ts';
 import { BiforestingController } from '../src/domains/biforesting/biforesting.controller.ts';
+import { ServersRepository } from '../src/domains/servers/servers.repository.ts';
 import { getAuthKey } from '../src/plugins/biforesting-link/auth-key.ts';
 import { encodeJsonPayload } from '../src/plugins/biforesting-link/decoders.ts';
 import { decodeFrame, parseSingleOuterUnit, Reader, Writer } from '../src/plugins/biforesting-link/frame-codec.ts';
@@ -36,31 +38,48 @@ const KNOWN = [
 type Doc = { instanceKey: string; enabledFeatures: number; enabledFixes: string[] };
 type Servers = typeof KNOWN;
 
+const realSource = (serverResolver as unknown as { source: Parameters<typeof serverResolver.setSource>[0] }).source;
+
 let docs: Map<string, Doc>;
 let servers: Servers;
 let policyDown: boolean;
 let serversDown: boolean;
+/** Policy keys whose read gets no answer. It ends only by the limit it was given, as in the driver. */
+let hangingKeys: Set<string>;
+let serversHang: boolean;
+/** The database goes away right after the next policy write. */
+let downAfterWrite: boolean;
 let policyReads: number;
 /** Set: the next policy read waits for the test, then gives what the test says. */
 let holdNext: ((read: { resolve: (doc: Doc | null) => void; reject: (err: Error) => void }) => void) | null;
 
 const down = (): Error => new Error('server selection timed out');
 
+function hang(timeoutMS: number | undefined): Promise<never> {
+  return new Promise((_, reject) => {
+    if (timeoutMS !== undefined) setTimeout(() => reject(new Error(`timed out after ${timeoutMS} ms`)), timeoutMS);
+  });
+}
+
 const fakePolicyDb = {
   collection: () => ({
     createIndex: async () => 'instanceKey_1',
-    findOne: async (q: { instanceKey: string }) => {
+    findOne: async (q: { instanceKey: string }, opts?: { timeoutMS?: number }) => {
       policyReads++;
       const hold = holdNext;
       if (hold) {
         holdNext = null;
         return new Promise((resolve, reject) => hold({ resolve, reject }));
       }
+      if (hangingKeys.has(q.instanceKey)) return hang(opts?.timeoutMS);
       if (policyDown) throw down();
       return docs.get(q.instanceKey) ?? null;
     },
-    updateOne: async (q: { instanceKey: string }, u: { $set: object; $setOnInsert: object }) => {
-      docs.set(q.instanceKey, { ...u.$setOnInsert, ...docs.get(q.instanceKey), ...u.$set, instanceKey: q.instanceKey } as Doc);
+    findOneAndUpdate: async (q: { instanceKey: string }, u: { $set: object; $setOnInsert: object }) => {
+      const doc = { ...u.$setOnInsert, ...docs.get(q.instanceKey), ...u.$set, instanceKey: q.instanceKey } as Doc;
+      docs.set(q.instanceKey, doc);
+      policyDown = downAfterWrite;
+      return doc;
     },
   }),
 } as unknown as Db;
@@ -166,6 +185,25 @@ let infos: Array<{ msg: string; fields: Record<string, unknown> }>;
 const failureWarns = (): string[] => warns.filter((m) => m.includes('read failed'));
 const endLines = (): Array<{ msg: string; fields: Record<string, unknown> }> =>
   infos.filter((l) => /reads work again|no server waits/.test(l.msg));
+const registeredLines = (): Array<Record<string, unknown>> => infos.filter((l) => l.msg.includes(': registered ')).map((l) => l.fields);
+
+/** Holds the session's message line with an op_res that is not finished until the test says so. */
+function holdLine(sessionId: string): { release: () => Promise<void> } {
+  let finish!: () => void;
+  lm.setOpSink({
+    onOpRes: () => new Promise<void>((resolve) => { finish = resolve; }),
+    onPresence: async () => undefined,
+    onLinkUp: async (key) => void linkUps.push(`ops:${key}`),
+  });
+  const handled = lm.dispatch(sessionId, 'biforesting:op_res', encodeJsonPayload(JSON.stringify({ opId: 'x', phase: 'ack' })));
+  return {
+    release: async () => {
+      finish();
+      await handled;
+      await settle();
+    },
+  };
+}
 
 before(() => setPolicyDbProvider(() => fakePolicyDb));
 
@@ -176,6 +214,9 @@ beforeEach(() => {
   servers = KNOWN;
   policyDown = false;
   serversDown = false;
+  hangingKeys = new Set();
+  serversHang = false;
+  downAfterWrite = false;
   policyReads = 0;
   holdNext = null;
   put('arc', GRANT, ['mod-fix-a']);
@@ -201,7 +242,8 @@ beforeEach(() => {
 beforeEach(async () => {
   await serverResolver.resolve('nobody');
   warns.length = 0;
-  serverResolver.setSource(async () => {
+  serverResolver.setSource(async (timeoutMS) => {
+    if (serversHang) return hang(timeoutMS);
     if (serversDown) throw down();
     return servers;
   });
@@ -559,6 +601,150 @@ test('a late lookup never evicts the newer session of the server', async () => {
   await b.register('srv-arc', 2n);
   assert.equal(b.acks.length, 1);
   assert.deepEqual(linkUps, ['ops:arc', 'sync:arc']);
+});
+
+test('a policy read that hangs fails after 15 s, its own doc or the tag doc, and the retry goes on', async () => {
+  put('onyx', GRANT);
+  for (const [server, key] of [['srv-arc', 'arc'], ['srv-o1', 'onyx']] as const) {
+    warns.length = 0;
+    hangingKeys.add(key);
+    const s = connect(`hang-${key}`);
+    const registered = s.register(server);
+    await settle();
+    await pass(14_999);
+    assert.deepEqual(failureWarns(), [], key);
+    await pass(1);
+    await registered;
+    assert.equal(failureWarns().length, 1, key);
+    assert.deepEqual(s.acks, []);
+    hangingKeys.clear();
+    await pass(1000);
+    assert.deepEqual(s.acks.map((a) => a.features), [GRANT], key);
+  }
+});
+
+test('a read of the servers that hangs fails after 15 s, and the retry goes on', async () => {
+  serversHang = true;
+  const s = connect('hang-servers');
+  const registered = s.register('srv-arc');
+  await settle();
+  await pass(15_000);
+  await registered;
+  assert.equal(failureWarns().length, 1);
+  assert.deepEqual(s.acks, []);
+  serversHang = false;
+  await pass(1000);
+  assert.deepEqual(s.acks.map((a) => a.accepted), [true]);
+});
+
+test('the driver gets the limit for a read of the servers from the link, and none from the other callers', async () => {
+  const limits: unknown[] = [];
+  const find = (_: object, opts: { timeoutMS?: number }) => ({ toArray: async () => (limits.push(opts.timeoutMS), servers) });
+  mock.getter(ServersRepository.prototype as unknown as { servers: object }, 'servers', () => ({ find }));
+  serverResolver.setSource(realSource);
+  assert.equal((await serverResolver.lookup('srv-arc')).instanceKey, 'arc');
+  await new ServersRepository().findAllForSync();
+  assert.deepEqual(limits, [15_000, undefined]);
+});
+
+test('a read of the retry that hangs does not keep a later change from the server', async () => {
+  policyDown = true;
+  const s = connect('hang-retry');
+  await s.register('srv-arc');
+  hangingKeys.add('arc');
+  await pass(1000);
+  hangingKeys.clear();
+  put('arc', NEXT);
+  assert.equal(await lm.resendRegAck('srv-arc'), false);
+  policyDown = false;
+  await pass(15_000);
+  assert.deepEqual(s.acks, []);
+  await pass(2000);
+  assert.deepEqual(s.acks.map((a) => a.features), [NEXT]);
+});
+
+test('PUT: the database goes away right after the write: the answer has what was written, the server gets it later', async () => {
+  const s = connect('put');
+  await s.register('srv-arc');
+  downAfterWrite = true;
+  const data = await putPolicy('srv-arc', { enabledFixes: [] });
+  assert.deepEqual([data['enabledFeatures'], data['enabledFixes'], data['reAcked']], [GRANT, [], false]);
+  assert.deepEqual(s.acks.map((a) => a.fixes), [['mod-fix-a']]);
+  policyDown = false;
+  await pass(1000);
+  assert.deepEqual(s.acks.map((a) => a.fixes), [['mod-fix-a'], []]);
+});
+
+test('the register work runs also when the first reg_ack could not be written', async () => {
+  const s = connect('half-open');
+  s.closed = true;
+  await s.register('srv-arc');
+  assert.deepEqual(s.acks, []);
+  assert.deepEqual(registeredLines().map((l) => l['ackSent']), [false]);
+  assert.deepEqual(linkUps, ['ops:arc', 'sync:arc']);
+});
+
+test('the late register work waits for the messages before it', async () => {
+  policyDown = true;
+  const s = connect('in-line');
+  await s.register('srv-arc');
+  const line = holdLine('in-line');
+  policyDown = false;
+  await pass(1000);
+  assert.equal(s.acks.length, 1, 'the reg_ack itself does not wait');
+  assert.deepEqual(linkUps, []);
+  await line.release();
+  assert.deepEqual(linkUps, ['ops:arc', 'sync:arc']);
+});
+
+test('the session closes between its late reg_ack and the register work: no work', async () => {
+  policyDown = true;
+  const s = connect('gone-after-ack');
+  await s.register('srv-arc');
+  const line = holdLine('gone-after-ack');
+  policyDown = false;
+  await pass(1000);
+  assert.equal(s.acks.length, 1);
+  lm.removeSession('gone-after-ack');
+  await line.release();
+  assert.deepEqual([linkUps, registeredLines()], [[], []]);
+});
+
+test('a resend whose read a newer one overtook says the server has the policy', async () => {
+  const s = connect('overtaken');
+  await s.register('srv-arc');
+  const held = holdPolicyRead();
+  const older = lm.resendRegAck('srv-arc');
+  const old = await held;
+  put('arc', NEXT);
+  assert.equal(await lm.resendRegAck('srv-arc'), true);
+  old.resolve({ instanceKey: 'arc', enabledFeatures: GRANT, enabledFixes: [] });
+  assert.equal(await older, true);
+  assert.deepEqual(s.acks.map((a) => a.features), [GRANT, NEXT]);
+});
+
+test('the registered line says when the session replaced another one', async () => {
+  await connect('dup#1').register('srv-arc', 1n);
+  await connect('dup#2').register('srv-arc', 2n);
+  assert.deepEqual(registeredLines().map((l) => [l['sessionId'], l['duplicate']]), [['dup#1', false], ['dup#2', true]]);
+});
+
+test('a hello whose lookup fails sends no connected event, its register sends the real one', async () => {
+  const events: Array<{ instanceKey: string; resolved: boolean }> = [];
+  const seen = (e: { instanceKey: string; resolved: boolean }): void => void events.push({ instanceKey: e.instanceKey, resolved: e.resolved });
+  eventBus.on('biforesting.link.connected', seen);
+  try {
+    serversDown = true;
+    const s = connect('hello-fails');
+    await s.hello('srv-arc');
+    await s.register('srv-arc');
+    assert.deepEqual(events, []);
+    serversDown = false;
+    await pass(1000);
+    assert.deepEqual(events, [{ instanceKey: 'arc', resolved: true }]);
+  } finally {
+    eventBus.off('biforesting.link.connected', seen);
+  }
 });
 
 test('the other readers of the policy stay closed on a failed read', async () => {
