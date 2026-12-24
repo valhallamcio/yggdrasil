@@ -34,6 +34,14 @@ export class ConflictError extends AppError {
   }
 }
 
+/** The answer is not known right now, for example because the database cannot be read. */
+export class UnavailableError extends AppError {
+  constructor(message: string, cause?: unknown) {
+    super(message, 503, 'UNAVAILABLE');
+    this.cause = cause;
+  }
+}
+
 export class InternalError extends AppError {
   constructor(message = 'Internal server error') {
     super(message, 500, 'INTERNAL_ERROR');

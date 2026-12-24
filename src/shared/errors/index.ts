@@ -5,5 +5,6 @@ export {
   UnauthorizedError,
   ForbiddenError,
   ConflictError,
+  UnavailableError,
   InternalError,
 } from './http-errors.js';

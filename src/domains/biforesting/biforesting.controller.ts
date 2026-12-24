@@ -1,7 +1,7 @@
 import type { Request, Response } from 'express';
 import { biforestingLinkManager } from '../../plugins/biforesting-link/link-manager.js';
 import { encodeQuestDown, encodeChunksDown } from '../../plugins/biforesting-link/decoders.js';
-import { resolvePolicy, setPolicy, maskForFeatures, featureNamesForMask, normalizeFixIds, inheritedKey } from '../../plugins/biforesting-link/policy-store.js';
+import { readPolicy, setPolicy, maskForFeatures, featureNamesForMask, normalizeFixIds, inheritedKey } from '../../plugins/biforesting-link/policy-store.js';
 import { opDispatcher, opsStore, compoundOps, fanOutOpUpdate } from '../../plugins/biforesting-link/ops-runtime.js';
 import { COMPOUND_TYPES } from '../../plugins/biforesting-link/compound-ops.js';
 import { latestSnapshot, listSnapshots, getSnapshot } from '../../plugins/biforesting-link/inv-store.js';
@@ -11,7 +11,7 @@ import { savePackLang } from '../../plugins/biforesting-link/pack-lang-store.js'
 import { saveIcons, getIcon, iconInfo } from '../../plugins/biforesting-link/icon-store.js';
 import { latestStored, rawHistory, hourlyHistory } from '../../plugins/biforesting-link/metrics-history.js';
 import { serverResolver } from '../../plugins/biforesting-link/server-resolver.js';
-import { NotFoundError, ValidationError } from '../../shared/errors/index.js';
+import { NotFoundError, UnavailableError, ValidationError } from '../../shared/errors/index.js';
 import { catalogEntry, dryRunConfirmError, OPS_CATALOG } from './ops-catalog.js';
 import { settlePreApplySnapshot } from './settle-snapshot.js';
 import { assertFeatureGranted, assertOneInstance, assertProfileBudget } from './profiles.controller.js';
@@ -21,6 +21,15 @@ import type { LinkServerParams, PolicyPutBody, QuestDownBody, ChunksDownBody, Op
 const QUEST_CHANNEL = 'biforesting:quest';
 const CHUNKS_CHANNEL = 'biforesting:chunks';
 
+
+/** A failed database read is a 503. As an unknown server or an empty policy, a caller could write it back. */
+async function readOr503<T>(what: string, read: Promise<T>): Promise<T> {
+  try {
+    return await read;
+  } catch (err) {
+    throw new UnavailableError(`${what} could not be read from the database. Nothing was changed. Try again later.`, err);
+  }
+}
 
 export class BiforestingController {
   /** Observability: snapshot of all live link sessions. */
@@ -268,12 +277,13 @@ export class BiforestingController {
 
   /**
    * The link policy a server runs (ZERO for unknown — features default off). `inheritedFrom`
-   * names the tag doc when a `tag:serverId` key has no doc of its own.
+   * names the tag doc when a `tag:serverId` key has no doc of its own. 503 when the server or the
+   * policy cannot be read.
    */
   getPolicy = async (req: Request, res: Response): Promise<void> => {
     const { server } = req.params as unknown as LinkServerParams;
-    const identity = await serverResolver.resolve(server);
-    const { policy, sourceKey } = await resolvePolicy(identity.instanceKey);
+    const identity = await readOr503(`Server '${server}'`, serverResolver.lookup(server));
+    const { policy, sourceKey } = await readOr503(`The policy of '${identity.instanceKey}'`, readPolicy(identity.instanceKey));
     res.json({
       data: {
         instanceKey: identity.instanceKey,
@@ -294,7 +304,7 @@ export class BiforestingController {
     const { server } = req.params as unknown as LinkServerParams;
     const body = req.body as PolicyPutBody;
 
-    const identity = await serverResolver.resolve(server);
+    const identity = await readOr503(`Server '${server}'`, serverResolver.lookup(server));
     if (!identity.resolved) {
       throw new ValidationError(`Unknown server '${server}' — policy must target a resolvable server`);
     }
