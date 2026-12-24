@@ -157,8 +157,8 @@ export interface EffectivePolicy {
 }
 
 /**
- * The stored policy, ZERO when there is no doc. Throws on a DB problem, so the reg_ack path can
- * tell "no doc" from "could not read". Everything else asks {@link resolvePolicy}.
+ * The stored policy, ZERO when there is no doc. Throws on a DB problem, so the reg_ack path and the
+ * policy GET can tell "no doc" from "could not read". Everything else asks {@link resolvePolicy}.
  */
 export async function readPolicy(instanceKey: string): Promise<EffectivePolicy> {
   const doc = await findEffective(instanceKey);
