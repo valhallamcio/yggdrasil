@@ -150,17 +150,26 @@ async function findEffective(instanceKey: string): Promise<LinkPolicyDoc | null>
   return parent ? policiesCol().findOne({ instanceKey: parent }) : null;
 }
 
+/** A policy and the key of the doc it came from: the key itself, its tag, or null for ZERO. */
+export interface EffectivePolicy {
+  policy: Omit<LinkPolicyDoc, 'instanceKey'>;
+  sourceKey: string | null;
+}
+
 /**
- * The policy and the key of the doc it came from (`sourceKey`: the key itself, its tag, or null
- * for ZERO). Fail-soft: any DB problem yields ZERO_POLICY (features stay off — never fail open).
+ * The stored policy, ZERO when there is no doc. Throws on a DB problem, so the reg_ack path can
+ * tell "no doc" from "could not read". Everything else asks {@link resolvePolicy}.
  */
-export async function resolvePolicy(
-  instanceKey: string,
-): Promise<{ policy: Omit<LinkPolicyDoc, 'instanceKey'>; sourceKey: string | null }> {
+export async function readPolicy(instanceKey: string): Promise<EffectivePolicy> {
+  const doc = await findEffective(instanceKey);
+  return doc ? { policy: policyOf(doc), sourceKey: doc.instanceKey } : { policy: ZERO_POLICY, sourceKey: null };
+}
+
+/** {@link readPolicy}, fail-soft: any DB problem yields ZERO_POLICY (features stay off — never fail open). */
+export async function resolvePolicy(instanceKey: string): Promise<EffectivePolicy> {
   try {
     await ensureIndex();
-    const doc = await findEffective(instanceKey);
-    return doc ? { policy: policyOf(doc), sourceKey: doc.instanceKey } : { policy: ZERO_POLICY, sourceKey: null };
+    return await readPolicy(instanceKey);
   } catch (err) {
     logger.warn({ err, instanceKey }, 'biforesting-link: policy lookup failed — using ZERO policy');
     return { policy: ZERO_POLICY, sourceKey: null };

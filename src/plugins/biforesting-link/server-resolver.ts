@@ -32,6 +32,19 @@ export interface GroupMember {
   name: string;
 }
 
+/** What a link gets while no server doc is known for its raw id. */
+export function unresolvedIdentity(linkServerId: string): LinkIdentity {
+  return {
+    linkServerId,
+    tag: null,
+    instanceKey: linkServerId,
+    name: null,
+    serverId: null,
+    serverOid: null,
+    resolved: false,
+  };
+}
+
 type ServerSource = () => ReturnType<ServersRepository['findAllForSync']>;
 
 const CACHE_TTL_MS = 60_000;
@@ -90,10 +103,14 @@ class ServerResolver {
     this.loadedAt = Date.now();
   }
 
+  /** Throws when the servers cannot be read. The cache then keeps what it has. */
+  private async refreshIfOld(): Promise<void> {
+    if (Date.now() - this.loadedAt > CACHE_TTL_MS) await this.refresh();
+  }
+
   private async ensureFresh(): Promise<void> {
-    if (Date.now() - this.loadedAt <= CACHE_TTL_MS) return;
     try {
-      await this.refresh();
+      await this.refreshIfOld();
     } catch (err) {
       logger.warn({ err }, 'biforesting-link: server cache refresh failed; using stale data');
     }
@@ -106,18 +123,38 @@ class ServerResolver {
 
   async resolve(linkServerId: string): Promise<LinkIdentity> {
     await this.ensureFresh();
-
-    // 1. Instance-precise match on Pterodactyl serverId.
-    let entry = this.byServerId.get(linkServerId);
-    if (!entry) {
+    if (!this.byServerId.has(linkServerId)) {
       // The id may have been added after the last refresh — try once more.
       try {
         await this.refresh();
       } catch {
         /* keep stale */
       }
-      entry = this.byServerId.get(linkServerId);
     }
+    return this.fromCache(linkServerId) ?? this.unknown(linkServerId);
+  }
+
+  /**
+   * {@link resolve} for the link handshake, where an unknown server is rejected: throws when the id
+   * is not in the cache and the servers could not be read. A failed read is the caller's to log.
+   */
+  async lookup(linkServerId: string): Promise<LinkIdentity> {
+    let failure: { err: unknown } | null = null;
+    try {
+      await this.refreshIfOld();
+      if (!this.byServerId.has(linkServerId)) await this.refresh();
+    } catch (err) {
+      failure = { err };
+    }
+    const known = this.fromCache(linkServerId);
+    if (known) return known;
+    if (failure) throw failure.err;
+    return this.unknown(linkServerId);
+  }
+
+  private fromCache(linkServerId: string): LinkIdentity | null {
+    // 1. Instance-precise match on Pterodactyl serverId.
+    const entry = this.byServerId.get(linkServerId);
     if (entry) {
       return {
         linkServerId,
@@ -160,17 +197,13 @@ class ServerResolver {
       };
     }
 
-    // 3. Unresolved — still observable, keyed by the raw id.
+    return null;
+  }
+
+  /** 3. Unresolved — still observable, keyed by the raw id. */
+  private unknown(linkServerId: string): LinkIdentity {
     logger.warn({ linkServerId }, 'biforesting-link: unresolved serverId (no matching server doc)');
-    return {
-      linkServerId,
-      tag: null,
-      instanceKey: linkServerId,
-      name: null,
-      serverId: null,
-      serverOid: null,
-      resolved: false,
-    };
+    return unresolvedIdentity(linkServerId);
   }
 
   /** The Bifrost group of a Pterodactyl serverId. Null when the server is unknown or in no group. */

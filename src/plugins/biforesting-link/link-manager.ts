@@ -10,8 +10,9 @@ import { saveQuests, saveChunks } from './persistence.js';
 import { saveItemRegistry } from './item-registry-store.js';
 import { decodeSpike } from './profile-spike.js';
 import { storeSpikeReport } from './profile-store.js';
-import { FEATURE_BITS, getPolicy, inheritedKey, resolvePolicy, ZERO_POLICY } from './policy-store.js';
-import { serverResolver } from './server-resolver.js';
+import { FEATURE_BITS, inheritedKey, readPolicy, ZERO_POLICY } from './policy-store.js';
+import { ReadFailureLog, retryPauseMs, type AckRetry } from './reg-ack-retry.js';
+import { serverResolver, unresolvedIdentity } from './server-resolver.js';
 import { SERVER_STOPPING } from './ops-store.js';
 import {
   LIVE_CHANNEL,
@@ -84,11 +85,21 @@ export interface LinkTransport {
   close(): void;
 }
 
+/**
+ * What became of one reg_ack: written, not written because the socket is gone, dropped because a
+ * newer read went out first, waiting for a read that works, or dropped because the session ended.
+ */
+type AckOutcome = 'sent' | 'unwritten' | 'overtaken' | 'waiting' | 'ended';
+
 interface Session {
   sessionId: string;
+  /** Counts up with every connection. Of two sessions of one server the higher one is the live one. */
+  connection: number;
   transport: LinkTransport;
   remote: string;
   identity: LinkIdentity | null;
+  /** The raw id that still has to be looked up. `identity` is a placeholder until then. */
+  lookupId: string | null;
   connectedAt: number;
   lastFrameAt: number | null;
   bytesIn: number;
@@ -103,6 +114,12 @@ interface Session {
   register: RegisterInfo | null;
   /** Bits granted in the last reg_ack (policy ∩ capabilities). 0 until the first reg_ack. */
   granted: number;
+  /** The rest of a register that waits for its reg_ack. Null once it ran. */
+  registerWork: { duplicate: boolean } | null;
+  /** Reads for a reg_ack, numbered as they start: the last one, the newest sent, the newest failed. */
+  ackReads: { last: number; sent: number; failed: number };
+  /** The one retry of a session whose reg_ack could not be read. */
+  ackRetry: AckRetry | null;
   /**
    * Set when the server answered an op `deferred`: it stops, so ops skip this session. It ends
    * with the session. The next JVM links as a new session.
@@ -132,6 +149,8 @@ class BiforestingLinkManager {
    */
   private readonly draining = new Map<string, Session>();
   listening = false;
+  private readonly readFailures = new ReadFailureLog();
+  private connections = 0;
   private downSeq = 0;
   private opSink: OpSink | null = null;
   private syncSink: SyncSink | null = null;
@@ -211,9 +230,11 @@ class BiforestingLinkManager {
   registerSession(sessionId: string, transport: LinkTransport, remote: string): void {
     this.sessions.set(sessionId, {
       sessionId,
+      connection: ++this.connections,
       transport,
       remote,
       identity: null,
+      lookupId: null,
       connectedAt: Date.now(),
       lastFrameAt: null,
       bytesIn: 0,
@@ -226,6 +247,9 @@ class BiforestingLinkManager {
       lastDataVersion: null,
       register: null,
       granted: 0,
+      registerWork: null,
+      ackReads: { last: 0, sent: 0, failed: 0 },
+      ackRetry: null,
       stopping: false,
       liveBucket: new TokenBucket(LIVE_UP_RATE_PER_SEC, LIVE_UP_BURST, Date.now()),
       liveUp: 0,
@@ -246,6 +270,7 @@ class BiforestingLinkManager {
     const s = this.sessions.get(sessionId);
     if (!s) return;
     this.sessions.delete(sessionId);
+    this.endAckRetry(s, false);
     logger.info(
       { sessionId, instanceKey: s.identity?.instanceKey ?? null, linkServerId: s.identity?.linkServerId ?? null },
       'biforesting-link: session closed',
@@ -289,9 +314,13 @@ class BiforestingLinkManager {
   dispatch(sessionId: string, channel: string, payload: Buffer): Promise<void> {
     const s = this.sessions.get(sessionId) ?? this.draining.get(sessionId);
     if (!s) return Promise.resolve();
+    return this.enqueue(s, channel, () => this.handle(s, channel, payload));
+  }
+
+  private enqueue(s: Session, channel: string, work: () => Promise<void>): Promise<void> {
     s.tail = s.tail
-      .then(() => this.handle(s, channel, payload))
-      .catch((err) => logger.warn({ err, sessionId, channel }, 'biforesting-link: failed to handle message'));
+      .then(work)
+      .catch((err) => logger.warn({ err, sessionId: s.sessionId, channel }, 'biforesting-link: failed to handle message'));
     return s.tail;
   }
 
@@ -424,7 +453,16 @@ class BiforestingLinkManager {
   }
 
   private async onHello(s: Session, linkServerId: string): Promise<void> {
-    const identity = await serverResolver.resolve(linkServerId);
+    let identity: LinkIdentity;
+    try {
+      identity = await serverResolver.lookup(linkServerId);
+    } catch (err) {
+      // The register comes right behind. It asks again, and it retries and logs a failed read.
+      s.identity = unresolvedIdentity(linkServerId);
+      s.lookupId = linkServerId;
+      logger.debug({ err, sessionId: s.sessionId, linkServerId }, 'biforesting-link: hello — server lookup failed');
+      return;
+    }
     s.identity = identity;
     logger.info(
       {
@@ -454,52 +492,27 @@ class BiforestingLinkManager {
    * `biforesting:register` — the richer two-way handshake the mod sends right after `hello`.
    * Resolves identity the same way `hello` does, guards against a second live session claiming the
    * same instance, binds the session, then replies with `biforesting:reg_ack` DOWN this same link.
+   * When the server or its policy cannot be read, the reg_ack and all that follows it wait for the
+   * retry ({@link retryRegAck}).
    */
   private async onRegister(s: Session, payload: Buffer): Promise<void> {
-    const reg = decodeRegister(payload, (reason) =>
+    s.register = decodeRegister(payload, (reason) =>
       logger.warn({ sessionId: s.sessionId, remote: s.remote, reason }, 'biforesting-sync: register sync tail ignored'),
     );
-    s.register = reg;
+    s.lookupId = s.register.serverId;
+    s.registerWork = { duplicate: false };
+    const ack = await this.sendRegAck(s);
+    if (ack === 'sent' || ack === 'unwritten') await this.finishRegister(s, ack === 'sent');
+  }
 
-    const identity = await serverResolver.resolve(reg.serverId);
-    s.identity = identity;
-
-    // Duplicate identity: NEWEST WINS. A restarted server must displace its own half-open
-    // zombie session (the old socket often lingers until a TCP timeout). bootNonce tells a
-    // restart (different nonce) from a config mistake (two servers, same id — also logged).
-    const dup = this.findDuplicateSession(s, identity);
-    if (dup) {
-      logger.warn(
-        {
-          sessionId: s.sessionId,
-          evictedSessionId: dup.sessionId,
-          serverId: identity.serverId ?? reg.serverId,
-          instanceKey: identity.instanceKey,
-          oldBootNonce: dup.register?.bootNonce ?? null,
-          newBootNonce: reg.bootNonce,
-          oldStopping: dup.stopping,
-        },
-        'biforesting-link: register — evicting older session bound to this identity (newest wins)',
-      );
-      if (dup.stopping) {
-        // Its JVM stops and may still answer `deferred` for ops it acked. It closes on its own.
-        this.sessions.delete(dup.sessionId);
-        this.draining.set(dup.sessionId, dup);
-        this.emitDisconnected(dup);
-      } else {
-        try {
-          dup.transport.close();
-        } catch {
-          /* already gone */
-        }
-        this.removeSession(dup.sessionId);
-      }
-    }
+  /** The part of a register that follows its reg_ack. Runs once per register, on the session tail. */
+  private async finishRegister(s: Session, ackSent: boolean): Promise<void> {
+    const { register: reg, identity, registerWork: work } = s;
+    if (!reg || !identity || !work || !this.isOpen(s)) return;
+    s.registerWork = null;
 
     const canonicalServerId = identity.serverId ?? reg.serverId;
     const friendlyName = identity.name ?? '';
-    const sent = await this.sendRegAck(s, canonicalServerId, friendlyName);
-
     logger.info(
       {
         sessionId: s.sessionId,
@@ -513,8 +526,8 @@ class BiforestingLinkManager {
         bootNonce: reg.bootNonce,
         instanceKey: identity.instanceKey,
         accepted: identity.resolved,
-        duplicate: !!dup,
-        ackSent: sent,
+        duplicate: work.duplicate,
+        ackSent,
         syncFp: reg.sync?.fp ?? null,
       },
       `biforesting-link: registered ${friendlyName || '(unnamed)'} (${canonicalServerId}) ` +
@@ -546,22 +559,100 @@ class BiforestingLinkManager {
     }
   }
 
+  private isOpen(s: Session): boolean {
+    return this.sessions.get(s.sessionId) === s;
+  }
+
+  /**
+   * Looks up who a registering session is and evicts the older session of the same server. When
+   * the read fails, the session keeps the identity it has, or gets a placeholder under its raw id.
+   */
+  private async identify(s: Session, linkServerId: string): Promise<void> {
+    let identity: LinkIdentity;
+    try {
+      identity = await serverResolver.lookup(linkServerId);
+    } catch (err) {
+      if (this.isOpen(s) && s.lookupId !== null) {
+        s.identity ??= unresolvedIdentity(linkServerId);
+        this.evictOlderSession(s, s.identity);
+      }
+      throw err;
+    }
+    // Another read of this session may have been first, or the session is gone.
+    if (!this.isOpen(s) || s.lookupId === null) return;
+    s.lookupId = null;
+    s.identity = identity;
+    this.evictOlderSession(s, identity);
+  }
+
+  /**
+   * Duplicate identity: NEWEST WINS. A restarted server must displace its own half-open
+   * zombie session (the old socket often lingers until a TCP timeout). bootNonce tells a
+   * restart (different nonce) from a config mistake (two servers, same id — also logged).
+   * `s` itself is the older one when its lookup had to wait and the next session came meanwhile.
+   */
+  private evictOlderSession(s: Session, identity: LinkIdentity): void {
+    const other = this.findDuplicateSession(s, identity);
+    if (!other) return;
+    const [old, kept] = other.connection < s.connection ? [other, s] : [s, other];
+    if (kept.registerWork) kept.registerWork.duplicate = true;
+    logger.warn(
+      {
+        sessionId: kept.sessionId,
+        evictedSessionId: old.sessionId,
+        serverId: identity.serverId ?? identity.linkServerId,
+        instanceKey: identity.instanceKey,
+        oldBootNonce: old.register?.bootNonce ?? null,
+        newBootNonce: kept.register?.bootNonce ?? null,
+        oldStopping: old.stopping,
+      },
+      'biforesting-link: register — evicting older session bound to this identity (newest wins)',
+    );
+    if (old.stopping) {
+      // Its JVM stops and may still answer `deferred` for ops it acked. It closes on its own.
+      this.sessions.delete(old.sessionId);
+      this.draining.set(old.sessionId, old);
+      this.emitDisconnected(old);
+    } else {
+      try {
+        old.transport.close();
+      } catch {
+        /* already gone */
+      }
+      this.removeSession(old.sessionId);
+    }
+  }
+
   /**
    * Build + send the authoritative reg_ack for a session from the CURRENT stored policy.
    * Unresolved identities and unknown servers get the ZERO policy — features stay off.
+   * A failed read sends nothing: the server keeps the policy it has, and the session's retry asks
+   * again. Reads can overlap (a retry and a policy change), so an older one never goes out after a
+   * newer one.
    */
-  private async sendRegAck(s: Session, canonicalServerId: string, friendlyName: string): Promise<boolean> {
+  private async sendRegAck(s: Session): Promise<AckOutcome> {
+    const read = ++s.ackReads.last;
+    let policy = ZERO_POLICY;
+    try {
+      if (s.lookupId !== null) await this.identify(s, s.lookupId);
+      if (s.identity?.resolved) policy = (await readPolicy(s.identity.instanceKey)).policy;
+    } catch (err) {
+      return this.ackReadFailed(s, read, err);
+    }
     const identity = s.identity;
-    const accepted = !!identity?.resolved;
-    const policy = accepted && identity ? await getPolicy(identity.instanceKey) : ZERO_POLICY;
+    if (!identity || !this.isOpen(s)) return 'ended';
+    if (read < s.ackReads.sent) return 'overtaken';
+    s.ackReads.sent = read;
+    if (read > s.ackReads.failed) this.endAckRetry(s, true);
+
     // Grant only bits the mod actually advertised: granted = policy ∩ capabilities.
     const caps = s.register?.capabilities ?? 0;
     const negotiatedVersion = Math.min(s.register?.linkProtocolVersion ?? 1, LINK_PROTOCOL_VERSION);
     s.granted = policy.enabledFeatures & caps;
     const ack = encodeRegAck({
-      accepted,
-      canonicalServerId,
-      friendlyName,
+      accepted: identity.resolved,
+      canonicalServerId: identity.serverId ?? identity.linkServerId,
+      friendlyName: identity.name ?? '',
       enabledFeatures: s.granted,
       metricsHz: policy.metricsHz,
       questHz: policy.questHz,
@@ -570,12 +661,58 @@ class BiforestingLinkManager {
       negotiatedVersion,
       enabledFixes: policy.enabledFixes,
     });
-    return this.sendDownToSession(s, REG_ACK, ack);
+    return this.sendDownToSession(s, REG_ACK, ack) ? 'sent' : 'unwritten';
+  }
+
+  private ackReadFailed(s: Session, read: number, err: unknown): AckOutcome {
+    if (read < s.ackReads.sent) return 'overtaken';
+    if (!this.mayRetryAck(s)) {
+      this.endAckRetry(s, false);
+      return 'ended';
+    }
+    s.ackReads.failed = Math.max(s.ackReads.failed, read);
+    this.readFailures.failed(s.sessionId, s.identity?.linkServerId ?? null, err);
+    if (!s.ackRetry) {
+      s.ackRetry = { pauses: 0, timer: null };
+      this.scheduleAckRetry(s, s.ackRetry);
+    }
+    return 'waiting';
+  }
+
+  private mayRetryAck(s: Session): boolean {
+    return this.isOpen(s) && !s.stopping && s.transport.writable();
+  }
+
+  private scheduleAckRetry(s: Session, retry: AckRetry): void {
+    retry.timer = setTimeout(() => void this.retryRegAck(s, retry), retryPauseMs(retry.pauses));
+    retry.timer.unref();
+    retry.pauses += 1;
+  }
+
+  private async retryRegAck(s: Session, retry: AckRetry): Promise<void> {
+    retry.timer = null;
+    if (!this.mayRetryAck(s)) return this.endAckRetry(s, false);
+    try {
+      await this.reAck(s);
+    } catch (err) {
+      logger.warn({ err, sessionId: s.sessionId }, 'biforesting-link: reg_ack retry failed');
+    }
+    // Still the retry of this session: this read failed, or a newer one did.
+    if (s.ackRetry === retry) this.scheduleAckRetry(s, retry);
+  }
+
+  private endAckRetry(s: Session, acked: boolean): void {
+    const retry = s.ackRetry;
+    if (!retry) return;
+    s.ackRetry = null;
+    if (retry.timer) clearTimeout(retry.timer);
+    this.readFailures.done(s.sessionId, acked);
   }
 
   /**
    * Re-send reg_ack to a live session after a policy change — the mod applies it immediately
-   * (live per-server kill switch / grant, no reconnect or redeploy). False if no live session.
+   * (live per-server kill switch / grant, no reconnect or redeploy). False if no live session, or
+   * if the policy could not be read: then the session's retry sends it.
    */
   async resendRegAck(server: string): Promise<boolean> {
     const s = this.getSessionByServer(server);
@@ -591,7 +728,12 @@ class BiforestingLinkManager {
     for (const s of [...this.sessions.values()]) {
       const key = s.identity?.resolved ? s.identity.instanceKey : null;
       if (!key || inheritedKey(key) !== tag) continue;
-      if ((await resolvePolicy(key)).sourceKey !== tag) continue;
+      // After a failed read the key may inherit, so it gets its reg_ack too, from the retry.
+      const sourceKey = await readPolicy(key).then(
+        (p) => p.sourceKey,
+        () => tag,
+      );
+      if (sourceKey !== tag) continue;
       if (await this.reAck(s)) sent++;
     }
     return sent;
@@ -599,25 +741,32 @@ class BiforestingLinkManager {
 
   private async reAck(s: Session): Promise<boolean> {
     if (!s.identity) return false;
+    const ack = await this.sendRegAck(s);
+    if (ack !== 'sent') return ack === 'overtaken';
+    if (s.registerWork) {
+      // The first reg_ack of a register that had to wait.
+      void this.enqueue(s, REGISTER, () => this.finishRegister(s, true));
+      return true;
+    }
     const identity = s.identity;
-    const sent = await this.sendRegAck(s, identity.serverId ?? identity.linkServerId, identity.name ?? '');
     // Player sync: a grant of player_sync drives the sync work that waited for it, as a link-up does.
-    if (sent && identity.resolved && this.syncSink) {
+    if (identity.resolved && this.syncSink) {
       try {
         await this.syncSink.onLinkUp(identity);
       } catch (err) {
         logger.warn({ err, sessionId: s.sessionId, instanceKey: identity.instanceKey }, 'biforesting-sync: reg_ack work failed');
       }
     }
-    return sent;
+    return true;
   }
 
-  /** Find another live session bound to the same resolved identity (instanceKey/serverId). */
+  /** Find another live session bound to the same resolved identity (instanceKey/serverId) or raw id. */
   private findDuplicateSession(self: Session, identity: LinkIdentity): Session | undefined {
     for (const other of this.sessions.values()) {
       if (other === self || !other.identity) continue;
       const oid = other.identity;
       if (
+        oid.linkServerId === identity.linkServerId ||
         oid.instanceKey === identity.instanceKey ||
         (identity.serverId !== null && oid.serverId === identity.serverId)
       ) {
@@ -886,6 +1035,7 @@ class BiforestingLinkManager {
   /** Close all sockets (graceful shutdown). */
   closeAll(): void {
     for (const s of [...this.sessions.values(), ...this.draining.values()]) {
+      this.endAckRetry(s, false);
       try {
         s.transport.close();
       } catch {

@@ -4,12 +4,15 @@ import assert from 'node:assert/strict';
 
 import { biforestingLinkManager } from '../src/plugins/biforesting-link/link-manager.ts';
 import { Writer } from '../src/plugins/biforesting-link/frame-codec.ts';
+import { serverResolver } from '../src/plugins/biforesting-link/server-resolver.ts';
 
 /**
- * D3: duplicate identity → NEWEST register wins, the older session is closed. Runs without Mongo:
- * the resolver fails soft (unresolved identity keyed by the raw serverId), which is exactly the
+ * D3: duplicate identity → NEWEST register wins, the older session is closed. Runs without Mongo and
+ * with no known server: an unresolved identity is keyed by the raw serverId, which is exactly the
  * duplicate-detection path a half-open zombie session hits after a backend restart.
  */
+
+serverResolver.setSource(async () => []);
 
 function registerPayload(serverId: string, bootNonce: bigint): Buffer {
   return new Writer()
