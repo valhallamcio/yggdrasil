@@ -497,7 +497,7 @@ export const OPS_CATALOG: Record<string, OpCatalogEntry> = {
     targetById: true,
     risk: 'dangerous',
     description:
-      'Put a player back exactly as a snapshot had them — slot-exact, armor in armor slots, full NBT. mode=replace (default) overwrites the inventory; mode=fill only touches slots that are now empty; slots[] restricts it to specific slots (ender = 100+i). The op goes to the uuid the snapshot was taken from. A target with another uuid, or with a name somebody else has today, is refused unless flags.snapshotOwner is the uuid of the snapshot. The gz blob is attached at dispatch; a pre-restore snapshot is auto-taken so it can be undone.',
+      'Put a player back exactly as a snapshot had them — slot-exact, armor in armor slots, full NBT. mode=replace (default) overwrites the inventory; mode=fill only touches slots that are now empty; slots[] restricts it to specific slots (ender = 100+i). The op goes to the uuid the snapshot was taken from. A name somebody else has today is refused. A target with another uuid is refused unless flags.snapshotOwner is the uuid of the snapshot. The gz blob is attached at dispatch; a pre-restore snapshot is auto-taken so it can be undone.',
   },
   profile_capture: {
     params: profileCaptureParams,

@@ -32,9 +32,9 @@ test('restore target: a name becomes the uuid of its holder today, or of the sna
   assert.deepEqual(restoreTarget(SNAP, { name: 'old' }, []), { target: { name: 'old', uuid: OWNER } }, 'given up');
 });
 
-test('restore target: a name somebody else has today is refused, unless snapshotOwner is the uuid of the snapshot', () => {
+test('restore target: a name somebody else has today is refused, also with snapshotOwner', () => {
   assert.match(errorOf(restoreTarget(SNAP, { name: 'Old' }, [OTHER])), /the name Old belongs to bbbbbbbb-/);
-  assert.deepEqual(restoreTarget(SNAP, { name: 'Old' }, [OTHER], OWNER), { target: { name: 'Old', uuid: OTHER } });
+  assert.match(errorOf(restoreTarget(SNAP, { name: 'Old' }, [OTHER], OWNER)), /the name Old belongs to bbbbbbbb-/);
 });
 
 test('restore target: a name of nobody or of two players needs the uuid, also with snapshotOwner', () => {

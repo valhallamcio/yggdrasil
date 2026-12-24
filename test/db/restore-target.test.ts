@@ -35,10 +35,12 @@ before(async () => {
     { tag: 'arc', serverId: SERVER, name: 'Arcadia' },
     { tag: 'gto', serverId: 'a0000002', name: 'Odyssey' },
   ]);
-  // The owner of the snapshots was "Old" and is "New" today. Somebody else has "Old" now.
+  // The owner of the snapshots was "Old" and is "New" today. Somebody else has "Old" now. The last
+  // three only have the names as a part of theirs.
   await bifrost.collection('players').insertMany([
     { uuid: OWNER, username: 'New' },
     { uuid: OTHER, username: 'Old' },
+    ...['New_One', 'The_New', 'Old_One'].map((username, i) => ({ uuid: `cccccccc-1111-4777-8666-55555555555${i}`, username })),
   ]);
   const client = await import('../../src/core/database/client.ts');
   await client.connectDatabase();
@@ -106,13 +108,10 @@ async function waiting(opId: string): Promise<OpDoc> {
   throw new Error('the restore never waited');
 }
 
-test('restore by a name somebody else has today: refused; with snapshotOwner it goes to that player', async () => {
+test('restore by a name somebody else has today: refused, also with snapshotOwner', async () => {
   const id = await snapshot();
   await refused(/the name Old belongs to bbbbbbbb-/, () => restore(id, { name: 'Old' }));
-
-  const op = await restore(id, { name: 'Old' }, { flags: { snapshotOwner: OWNER.toUpperCase() } });
-  assert.deepEqual([op.target, op.flags.snapshotOwner], [{ name: 'Old', uuid: OTHER }, OWNER]);
-  assert.deepEqual(sent.map((w) => [w.type, w.target]), [['inspect_inventory', { uuid: OTHER }], ['restore_inventory', { uuid: OTHER }]]);
+  await refused(/the name Old belongs to bbbbbbbb-/, () => restore(id, { name: 'Old' }, { flags: { snapshotOwner: OWNER } }));
 });
 
 test('restore by the name of today: stored with the uuid, so a later holder of the name does not wake it', async () => {
@@ -134,8 +133,9 @@ test('restore by uuid: the owner in capitals is fine; another player only with s
 
   await refused(/but the target is bbbbbbbb-/, () => restore(id, { uuid: OTHER }));
   await refused(/but the target is bbbbbbbb-/, () => restore(id, { uuid: OTHER }, { flags: { snapshotOwner: OTHER } }));
-  await restore(id, { uuid: OTHER }, { flags: { snapshotOwner: OWNER } });
-  assert.deepEqual(sent.at(-1)?.target, { uuid: OTHER });
+  const op = await restore(id, { uuid: OTHER, name: 'Old' }, { flags: { snapshotOwner: OWNER.toUpperCase() } });
+  assert.deepEqual([op.target, op.flags.snapshotOwner], [{ uuid: OTHER, name: 'Old' }, OWNER]);
+  assert.deepEqual(sent.map((w) => [w.type, w.target]), [['inspect_inventory', { uuid: OTHER }], ['restore_inventory', { uuid: OTHER }]]);
 });
 
 test('restore of a snapshot that is gone or of another server: refused at creation', async () => {
