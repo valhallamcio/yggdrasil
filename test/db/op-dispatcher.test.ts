@@ -65,7 +65,7 @@ before(async () => {
   mongo = await startTestMongo();
   store = new OpsStore(() => mongo.client.db('ygg_dispatch_test'));
   setPolicyDbProvider(() => mongo.client.db('ygg_dispatch_test'));
-  for (const key of ['pack-a', 'pack-down', 'pack-b', 'pack-c', 'pack-evil', 'pack-f', 'pack-w', 'pack-s', 'pack-e', 'pack-t']) {
+  for (const key of ['pack-a', 'pack-down', 'pack-b', 'pack-c', 'pack-evil', 'pack-f', 'pack-w', 'pack-n', 'pack-s', 'pack-e', 'pack-t']) {
     await grantOps(key);
   }
   for (const key of ['defer-a', 'defer-b', 'defer-c', 'defer-d', 'defer-e', 'defer-f', 'defer-g', 'defer-h', 'defer-i']) await grantOps(key);
@@ -195,6 +195,28 @@ test('dispatcher: waiting_player parks; presence join requeues + re-dispatches',
   assert.equal((await store.get(op._id))?.state, 'dispatched');
   assert.equal(port.sent.length, sentBefore + 1);
   assert.equal(port.sent.at(-1)!.body['opId'], op._id);
+});
+
+test('dispatcher: a waiting op with a uuid is not for the player who has its name now', async () => {
+  const port = mkPort();
+  const d = new OpDispatcher(store, port);
+  port.live.add('pack-n');
+
+  const target = { uuid: '99999999-1111-7777-6666-555555555555', name: 'Renamed' };
+  const { op } = await store.create(mkInput('pack-n', { target }));
+  await d.onLinkUp('pack-n');
+  await d.onOpRes('pack-n', { opId: op._id, phase: 'result', status: 'waiting_player' });
+
+  const sentBefore = port.sent.length;
+  const other = { uuid: '22222222-1111-7777-6666-555555555555', name: 'Renamed' };
+  await d.onPresence('pack-n', { event: 'join', player: other, online: null });
+  await d.onPresence('pack-n', { event: 'snapshot', player: null, online: [other] });
+  assert.equal((await store.get(op._id))?.state, 'waiting_player');
+  assert.equal(port.sent.length, sentBefore);
+
+  await d.onPresence('pack-n', { event: 'join', player: { uuid: target.uuid, name: 'Later' }, online: null });
+  assert.equal((await store.get(op._id))?.state, 'dispatched');
+  assert.equal(port.sent.length, sentBefore + 1);
 });
 
 test('dispatcher: presence snapshot wakes waiting ops too (link-up after restart)', async () => {

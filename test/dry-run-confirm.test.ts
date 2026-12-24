@@ -43,3 +43,10 @@ test('dry-run confirm: uuid targets match on uuid even when names are absent', (
   assert.equal(dryRunConfirmError(d, { ...APPLY, target: { uuid: 'u-1' } }, NOW), null);
   assert.match(dryRunConfirmError(d, { ...APPLY, target: { uuid: 'u-2' } }, NOW)!, /different player/);
 });
+
+test('dry-run confirm: two uuids decide alone, whatever the names are', () => {
+  const d = dry({ target: { uuid: 'u-1', name: 'Steve' } });
+  assert.match(dryRunConfirmError(d, { ...APPLY, target: { uuid: 'u-2', name: 'Steve' } }, NOW)!, /different player/);
+  assert.equal(dryRunConfirmError(d, { ...APPLY, target: { uuid: 'U-1', name: 'Alex' } }, NOW), null);
+  assert.equal(dryRunConfirmError(dry(), { ...APPLY, target: { uuid: 'u-1', name: 'Steve' } }, NOW), null);
+});

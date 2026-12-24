@@ -550,12 +550,10 @@ export function dryRunConfirmError(
   if (dry.type !== apply.type) return 'dry-run type differs from the apply type';
   if (dry.instanceKey !== apply.instanceKey) return 'dry-run ran against a different server';
   if (dry.flags?.dryRun !== true) return 'referenced op was not a dry-run';
-  const sameTarget =
-    !!dry.target &&
-    !!apply.target &&
-    ((!!dry.target.uuid && dry.target.uuid === apply.target.uuid) ||
-      (!!dry.target.name && !!apply.target.name && dry.target.name.toLowerCase() === apply.target.name.toLowerCase()));
-  if (!sameTarget) return 'dry-run targeted a different player';
+  // A name can belong to somebody else by now, so it counts only when one side has no uuid.
+  const key = dry.target?.uuid && apply.target?.uuid ? 'uuid' : 'name';
+  const wanted = apply.target?.[key]?.toLowerCase();
+  if (!wanted || dry.target?.[key]?.toLowerCase() !== wanted) return 'dry-run targeted a different player';
   if (dry.completedAt === null || now - new Date(dry.completedAt).getTime() >= DRY_RUN_CONFIRM_WINDOW_MS) {
     return 'dry-run is older than 15 min — re-run it';
   }

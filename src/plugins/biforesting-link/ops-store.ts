@@ -409,12 +409,16 @@ export class OpsStore {
       .toArray();
   }
 
-  /** waiting_player ops for a player who just joined (matched by uuid or name, case-insensitive). */
+  /**
+   * waiting_player ops for a player who just joined. An op with a uuid matches on the uuid alone, because its name can
+   * belong to somebody else by now. One without matches on the whole name. Both case-insensitive.
+   */
   async findWaitingForPlayer(instanceKey: string, uuid: string, name: string): Promise<OpDoc[]> {
     const ops = await this.col().find({ instanceKey, state: 'waiting_player' }).toArray();
-    const lower = name.toLowerCase();
-    return ops.filter(
-      (op) => op.target !== null && (op.target.uuid === uuid || op.target.name?.toLowerCase() === lower),
+    return ops.filter(({ target }) =>
+      target?.uuid
+        ? target.uuid.toLowerCase() === uuid.toLowerCase()
+        : target?.name?.toLowerCase() === name.toLowerCase(),
     );
   }
 }

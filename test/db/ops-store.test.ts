@@ -154,18 +154,24 @@ test('ops-store: findDispatchable respects notBefore and expiry', async () => {
   assert.ok(!ids.includes(later._id), 'notBefore in the future is held back');
 });
 
-test('ops-store: waiting_player parks and requeues by uuid or name (case-insensitive)', async () => {
-  const target = { uuid: '11111111-2222-3333-4444-555555555555', name: 'SomePlayer' };
-  const { op } = await store.create(mkInput({ instanceKey: 'wp-test', target }));
-  await store.markDispatched(op._id);
-  assert.equal((await store.markWaitingPlayer(op._id))?.state, 'waiting_player');
+test('ops-store: waiting_player parks and requeues by the uuid, by the whole name only without one', async () => {
+  const uuid = 'aaaaaaaa-2222-3333-4444-555555555555';
+  const park = async (target: { uuid?: string; name?: string }): Promise<string> => {
+    const { op } = await store.create(mkInput({ instanceKey: 'wp-test', target }));
+    await store.markDispatched(op._id);
+    assert.equal((await store.markWaitingPlayer(op._id))?.state, 'waiting_player');
+    return op._id;
+  };
+  const both = await park({ uuid, name: 'SomePlayer' });
+  const upper = await park({ uuid: uuid.toUpperCase() });
+  const nameOnly = await park({ name: 'SomePlayer' });
+  const woken = async (id: string, name: string): Promise<string[]> =>
+    (await store.findWaitingForPlayer('wp-test', id, name)).map((o) => o._id).sort();
 
-  const byUuid = await store.findWaitingForPlayer('wp-test', target.uuid, 'unrelated');
-  assert.ok(byUuid.some((o) => o._id === op._id));
-  const byName = await store.findWaitingForPlayer('wp-test', 'other-uuid', 'sOmEpLaYeR');
-  assert.ok(byName.some((o) => o._id === op._id));
-  const miss = await store.findWaitingForPlayer('wp-test', 'other-uuid', 'NotHim');
-  assert.ok(!miss.some((o) => o._id === op._id));
+  assert.deepEqual(await woken(uuid, 'NewName'), [both, upper].sort());
+  assert.deepEqual(await woken('other-uuid', 'sOmEpLaYeR'), [nameOnly]);
+  assert.deepEqual(await woken(uuid, 'SomePlayer'), [both, upper, nameOnly].sort());
+  assert.deepEqual(await woken('other-uuid', 'SomePlay'), []);
 
-  assert.equal((await store.requeueWaiting(op._id, 'player joined'))?.state, 'pending');
+  assert.equal((await store.requeueWaiting(both, 'player joined'))?.state, 'pending');
 });
