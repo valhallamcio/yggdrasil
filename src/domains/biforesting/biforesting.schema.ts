@@ -93,6 +93,11 @@ export const opCreateBodySchema = z.object({
       dryRun: z.boolean().optional(),
       /** Required true by requiresConfirm (dangerous) catalog entries — the REST half of the Discord confirm. */
       confirm: z.boolean().optional(),
+      /**
+       * restore_inventory only: the uuid the snapshot was taken from. Needed when the target is another
+       * player than that, and ignored when it is the same one.
+       */
+      snapshotOwner: z.string().uuid().toLowerCase().optional(),
     })
     .optional(),
   idempotencyKey: z.string().min(8).max(128).optional(),

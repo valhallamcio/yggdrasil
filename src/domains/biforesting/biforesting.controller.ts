@@ -5,6 +5,7 @@ import { resolvePolicy, setPolicy, maskForFeatures, featureNamesForMask, normali
 import { opDispatcher, opsStore, compoundOps, fanOutOpUpdate } from '../../plugins/biforesting-link/ops-runtime.js';
 import { COMPOUND_TYPES } from '../../plugins/biforesting-link/compound-ops.js';
 import { latestSnapshot, listSnapshots, getSnapshot } from '../../plugins/biforesting-link/inv-store.js';
+import { uuidsWithName } from '../../plugins/biforesting-link/player-names.js';
 import { searchQuests, questRegistryInfo } from '../../plugins/biforesting-link/quest-registry-store.js';
 import { searchItems, itemRegistryInfo } from '../../plugins/biforesting-link/item-registry-store.js';
 import { savePackLang } from '../../plugins/biforesting-link/pack-lang-store.js';
@@ -13,9 +14,11 @@ import { latestStored, rawHistory, hourlyHistory } from '../../plugins/biforesti
 import { serverResolver } from '../../plugins/biforesting-link/server-resolver.js';
 import { NotFoundError, ValidationError } from '../../shared/errors/index.js';
 import { catalogEntry, dryRunConfirmError, OPS_CATALOG } from './ops-catalog.js';
+import { restoreTarget } from './restore-target.js';
 import { settlePreApplySnapshot } from './settle-snapshot.js';
 import { assertFeatureGranted, assertOneInstance, assertProfileBudget } from './profiles.controller.js';
 import { PROFILE_FETCH_EXEC_TIMEOUT_MS, profileCaptureExecTimeoutMs } from './profile-budget.js';
+import type { OpTarget } from '../../plugins/biforesting-link/types.js';
 import type { LinkServerParams, PolicyPutBody, QuestDownBody, ChunksDownBody, OpCreateBody, OpIdParams, OpListQuery, MetricsHistoryQuery, PlayerInvParams, SnapshotIdParams, QuestSearchQuery, ItemSearchQuery, PackParams, PackIconParams, PackLangBody, IconsUploadBody } from './biforesting.schema.js';
 
 const QUEST_CHANNEL = 'biforesting:quest';
@@ -394,6 +397,11 @@ export class BiforestingController {
       execTimeoutMs ??= PROFILE_FETCH_EXEC_TIMEOUT_MS;
     }
 
+    const target =
+      body.type === 'restore_inventory' && body.target
+        ? await this.restoreInventoryTarget(identity.instanceKey, String(body.params['snapshotId']), body.target, body)
+        : (body.target ?? null);
+
     // Destructive-apply guard (phase 5): a non-dry-run of a requiresDryRunConfirm type must
     // reference a FRESH completed dry-run of the same type+target on the same instance.
     if (entry.requiresDryRunConfirm && !body.flags?.dryRun) {
@@ -404,7 +412,7 @@ export class BiforestingController {
       const reason = dryRunConfirmError(dry, {
         type: body.type,
         instanceKey: identity.instanceKey,
-        target: body.target ?? null,
+        target,
       });
       if (reason) {
         throw new ValidationError(`confirmedFromDryRun rejected: ${reason}`);
@@ -414,13 +422,13 @@ export class BiforestingController {
     // Auto-prepended pre-apply snapshot (best-effort restore point, plan D12) — for dry-run-
     // confirmed applies AND autoSnapshot types (standalone inventory_clear). Compound children
     // never pass through here (account_reset's chain snapshots as child 0), so no double-snapshot.
-    if ((entry.requiresDryRunConfirm || entry.autoSnapshot) && !body.flags?.dryRun && body.target) {
+    if ((entry.requiresDryRunConfirm || entry.autoSnapshot) && !body.flags?.dryRun && target) {
       const { op: snap } = await opsStore.create({
         instanceKey: identity.instanceKey,
         serverTag: identity.tag,
         type: 'inspect_inventory',
         params: {},
-        target: body.target ?? null,
+        target,
         createdBy: 'auto:pre-apply-snapshot',
       });
       // Must SETTLE before the apply is created, not just be dispatched. On the mod's offline
@@ -440,7 +448,7 @@ export class BiforestingController {
       serverTag: identity.tag,
       type: body.type,
       params: parsed.data as Record<string, unknown>,
-      target: body.target ?? null,
+      target,
       flags: { ...(body.flags ?? {}), ...(compound ? { compound: true } : {}) },
       ...(body.idempotencyKey ? { idempotencyKey: body.idempotencyKey } : {}),
       notBefore: body.notBefore ?? null,
@@ -461,6 +469,30 @@ export class BiforestingController {
     const current = (await opsStore.get(op._id)) ?? op;
     res.status(replayed ? 200 : 201).json({ data: { op: current, replayed } });
   };
+
+  /**
+   * The target a `restore_inventory` is stored with: always with a uuid, see {@link restoreTarget}.
+   * A key that already has an op replays that op, so its target stands, also when the snapshot is
+   * gone by now.
+   */
+  private async restoreInventoryTarget(
+    instanceKey: string,
+    snapshotId: string,
+    target: OpTarget,
+    { idempotencyKey, flags }: Pick<OpCreateBody, 'idempotencyKey' | 'flags'>,
+  ): Promise<OpTarget | null> {
+    const existing = idempotencyKey ? await opsStore.getByIdempotencyKey(idempotencyKey) : null;
+    if (existing) return existing.target;
+    const snap = await getSnapshot(snapshotId);
+    if (!snap) throw new ValidationError(`snapshot ${snapshotId} not found (ring may have rolled over)`);
+    if (snap.instanceKey !== instanceKey) {
+      throw new ValidationError(`snapshot ${snapshotId} belongs to ${snap.instanceKey}, not ${instanceKey}`);
+    }
+    const holders = target.uuid || !target.name ? [] : await uuidsWithName(target.name);
+    const resolved = restoreTarget({ id: snapshotId, uuid: snap.uuid, name: snap.name }, target, holders, flags?.snapshotOwner);
+    if ('error' in resolved) throw new ValidationError(resolved.error);
+    return resolved.target;
+  }
 
   /** Resume a FAILED compound parent from its checkpoint (fresh child for the first incomplete step). */
   resumeOp = async (req: Request, res: Response): Promise<void> => {

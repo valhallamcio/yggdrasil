@@ -117,6 +117,6 @@ export async function getSnapshot(id: string): Promise<InvSnapshotDoc | null> {
   return col().findOne({ _id: new ObjectId(id) });
 }
 
-function escapeRegex(s: string): string {
+export function escapeRegex(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }

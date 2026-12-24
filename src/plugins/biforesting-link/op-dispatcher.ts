@@ -7,10 +7,27 @@ import { getPolicy, FEATURE_BITS } from './policy-store.js';
 import { issueUploadGrant, profileUploadUrl, UPLOAD_GRACE_MS } from './profile-store.js';
 import { SERVER_STOPPING, type OpsStore } from './ops-store.js';
 import type { SyncSnapshotDoc } from './sync-snapshot-store.js';
-import type { OpDoc, OpResMsg, OpSession, PresenceMsg } from './types.js';
+import type { OpDoc, OpResMsg, OpSession, OpTarget, PresenceMsg } from './types.js';
 
 export const OP_CHANNEL = 'biforesting:op';
 const CAP_OPS = FEATURE_BITS['ops']!;
+
+/** The target the mod gets. The stored op keeps the name, see `targetById` in the catalog. */
+function wireTarget(op: OpDoc): OpTarget | null {
+  const uuid = op.target?.uuid;
+  return uuid && catalogEntry(op.type)?.targetById ? { uuid: uuid.toLowerCase() } : op.target;
+}
+
+/**
+ * The offline edit of the mod answers with the target as `player`, so with the uuid when the name
+ * did not go out. Staff read the name of the op there.
+ */
+function withTargetName(op: OpDoc, result: unknown): unknown {
+  const player = (result as { player?: unknown } | null | undefined)?.player;
+  const { uuid, name } = op.target ?? {};
+  if (!uuid || !name || typeof player !== 'string' || player.toLowerCase() !== uuid.toLowerCase()) return result ?? null;
+  return { ...(result as object), player: name };
+}
 
 /** How the dispatcher reaches a live link session (implemented by the link manager). */
 export interface OpSendPort {
@@ -131,11 +148,13 @@ export class OpDispatcher {
     // restore_inventory carries only a snapshotId on the doc; the opaque gz blob is attached
     // HERE so the stored op stays small and a re-dispatch always re-reads the live snapshot.
     let params = dispatched.params;
+    let target = wireTarget(dispatched);
     let blob: Buffer | null = null;
     if (dispatched.type === 'restore_inventory') {
       const hydrated = await this.hydrateRestore(dispatched);
       if (!hydrated) return false; // already marked failed with the reason
       params = hydrated.params;
+      target = hydrated.target;
       blob = hydrated.blob;
     } else if (dispatched.type === 'sync_apply' || dispatched.type === 'quests_import_party') {
       const hydrated = await this.hydrateSyncBlob(dispatched);
@@ -152,7 +171,7 @@ export class OpDispatcher {
       opId: dispatched._id,
       type: dispatched.type,
       params,
-      target: dispatched.target,
+      target,
       flags: dispatched.flags,
       execTimeoutMs: dispatched.execTimeoutMs,
       expiresAt: dispatched.expiresAt.getTime(),
@@ -172,7 +191,7 @@ export class OpDispatcher {
    * parsed here (same rule as ingest — restore tooling is mod-side); Node only base64s it.
    * Returns null after marking the op failed when the snapshot can't legitimately be applied.
    */
-  private async hydrateRestore(op: OpDoc): Promise<{ params: Record<string, unknown>; blob: Buffer } | null> {
+  private async hydrateRestore(op: OpDoc): Promise<{ params: Record<string, unknown>; target: OpTarget; blob: Buffer } | null> {
     const snapshotId = String(op.params['snapshotId'] ?? '');
     const fail = async (reason: string): Promise<null> => {
       const failed = await this.store.markFailed(op._id, reason);
@@ -186,9 +205,12 @@ export class OpDispatcher {
     if (snap.instanceKey !== op.instanceKey) {
       return fail(`snapshot belongs to ${snap.instanceKey}, not ${op.instanceKey}`);
     }
-    // Restoring one player's inventory onto another is never a typo worth honouring.
+    // Another player than the snapshot's only gets it when the caller named that one as its owner.
+    // An op without a uuid was stored before createOp put it in: it goes to the snapshot's.
     const t = op.target;
-    const matches = t ? (t.uuid ? t.uuid === snap.uuid : t.name?.toLowerCase() === snap.name.toLowerCase()) : false;
+    const owner = snap.uuid.toLowerCase();
+    const uuid = t?.uuid?.toLowerCase();
+    const matches = uuid ? uuid === owner || op.flags.snapshotOwner === owner : t?.name?.toLowerCase() === snap.name.toLowerCase();
     if (!matches) {
       return fail(`snapshot is ${snap.name}'s, but the op targets ${t?.uuid ?? t?.name ?? 'nobody'}`);
     }
@@ -200,6 +222,7 @@ export class OpDispatcher {
         takenAt: snap.takenAt.getTime(),
         reason: snap.reason,
       },
+      target: { uuid: uuid ?? owner },
       blob: Buffer.from(snap.gz.buffer),
     };
   }
@@ -302,7 +325,7 @@ export class OpDispatcher {
     } else if (msg.status === 'completed') {
       updated = await this.store.markCompleted(msg.opId, {
         ok: true,
-        data: msg.result ?? null,
+        data: withTargetName(op, msg.result),
         ...(msg.durationMs !== undefined ? { durationMs: msg.durationMs } : {}),
       });
     } else if (msg.status === 'failed') {

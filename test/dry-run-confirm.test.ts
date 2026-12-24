@@ -50,3 +50,8 @@ test('dry-run confirm: two uuids decide alone, whatever the names are', () => {
   assert.equal(dryRunConfirmError(d, { ...APPLY, target: { uuid: 'U-1', name: 'Alex' } }, NOW), null);
   assert.equal(dryRunConfirmError(dry(), { ...APPLY, target: { uuid: 'u-1', name: 'Steve' } }, NOW), null);
 });
+
+test('dry-run confirm: a dry-run with a uuid does not confirm an apply by the name alone', () => {
+  const d = dry({ target: { uuid: 'u-1', name: 'Steve' } });
+  assert.match(dryRunConfirmError(d, APPLY, NOW)!, /needs the same uuid/);
+});

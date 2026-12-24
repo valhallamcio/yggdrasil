@@ -7,6 +7,7 @@ import { DEFERRED_NOTE, MAX_DEFERRALS, OpsStore } from '../../src/plugins/bifore
 import { OpDispatcher, OP_CHANNEL } from '../../src/plugins/biforesting-link/op-dispatcher.ts';
 import { decodeJsonPayload } from '../../src/plugins/biforesting-link/decoders.ts';
 import { setPolicy, setPolicyDbProvider, maskForFeatures } from '../../src/plugins/biforesting-link/policy-store.ts';
+import { OPS_CATALOG } from '../../src/domains/biforesting/ops-catalog.ts';
 import { classifyOp, provablyUnrun } from '../../src/plugins/biforesting-link/sync-runner.ts';
 import type { OpResMsg, OpSession } from '../../src/plugins/biforesting-link/types.ts';
 
@@ -65,7 +66,7 @@ before(async () => {
   mongo = await startTestMongo();
   store = new OpsStore(() => mongo.client.db('ygg_dispatch_test'));
   setPolicyDbProvider(() => mongo.client.db('ygg_dispatch_test'));
-  for (const key of ['pack-a', 'pack-down', 'pack-b', 'pack-c', 'pack-evil', 'pack-f', 'pack-w', 'pack-n', 'pack-s', 'pack-e', 'pack-t']) {
+  for (const key of ['pack-a', 'pack-down', 'pack-b', 'pack-c', 'pack-evil', 'pack-f', 'pack-w', 'pack-n', 'pack-s', 'pack-e', 'pack-t', 'pack-l']) {
     await grantOps(key);
   }
   for (const key of ['defer-a', 'defer-b', 'defer-c', 'defer-d', 'defer-e', 'defer-f', 'defer-g', 'defer-h', 'defer-i']) await grantOps(key);
@@ -217,6 +218,52 @@ test('dispatcher: a waiting op with a uuid is not for the player who has its nam
   await d.onPresence('pack-n', { event: 'join', player: { uuid: target.uuid, name: 'Later' }, online: null });
   assert.equal((await store.get(op._id))?.state, 'dispatched');
   assert.equal(port.sent.length, sentBefore + 1);
+});
+
+test('dispatcher: these ops go out with the uuid alone, the rest with uuid and name; the stored op keeps the name', async () => {
+  const byId = [
+    'remove_item', 'take_item', 'take_slot', 'give_item', 'teleport', 'heal', 'set_gamemode', 'inventory_clear',
+    'inspect_inventory', 'team_reset', 'claims_transfer', 'claims_release',
+  ];
+  // Dispatched with a blob or never: restore_inventory is in restore-target.test.ts.
+  const elsewhere = ['restore_inventory', 'sync_apply', 'quests_import_party', 'account_reset'];
+  const rest = Object.keys(OPS_CATALOG).filter((t) => !OPS_CATALOG[t]!.serverGlobal && ![...byId, ...elsewhere].includes(t));
+  assert.ok(['quest_complete', 'quest_reset', 'task_complete', 'sync_probe', 'quests_action'].every((t) => rest.includes(t)));
+  assert.deepEqual(Object.keys(OPS_CATALOG).filter((t) => OPS_CATALOG[t]!.targetById).sort(), [...byId, 'restore_inventory'].sort());
+
+  const port = mkPort();
+  const d = new OpDispatcher(store, port);
+  port.live.add('pack-id');
+  await setPolicy('pack-id', { enabledFeatures: maskForFeatures(['play_transport', 'ops', 'take_slot', 'player_sync']) }, 'test');
+  const target = { uuid: 'ABCDEF99-1111-4777-8666-555555555555', name: 'Renamed' };
+  for (const type of [...byId, ...rest]) {
+    const { op } = await store.create(mkInput('pack-id', { type, target }));
+    await d.onOpCreated(op);
+    const wire = port.sent.at(-1)!.body;
+    assert.deepEqual([wire['opId'], wire['target']], [op._id, byId.includes(type) ? { uuid: target.uuid.toLowerCase() } : target], type);
+    assert.deepEqual((await store.get(op._id))?.target, target, type);
+  }
+
+  const { op: nameOnly } = await store.create(mkInput('pack-id', { type: 'heal', target: { name: 'Renamed' } }));
+  await d.onOpCreated(nameOnly);
+  assert.deepEqual(port.sent.at(-1)!.body['target'], { name: 'Renamed' });
+});
+
+test('dispatcher: a result labelled with the uuid of the target shows its name, any other label stays', async () => {
+  const port = mkPort();
+  const d = new OpDispatcher(store, port);
+  port.live.add('pack-l');
+  const uuid = '99999999-2222-7777-6666-555555555555';
+  const run = async (target: object, result: unknown): Promise<unknown> => {
+    const { op } = await store.create(mkInput('pack-l', { type: 'remove_item', target }));
+    await d.onOpCreated(op);
+    await d.onOpRes('pack-l', { opId: op._id, phase: 'result', status: 'completed', result });
+    return (await store.get(op._id))?.result?.data;
+  };
+  assert.deepEqual(await run({ uuid: uuid.toUpperCase(), name: 'Steve' }, { player: uuid, totalRemoved: 3 }), { player: 'Steve', totalRemoved: 3 });
+  assert.deepEqual(await run({ uuid, name: 'Steve' }, { player: 'Later' }), { player: 'Later' });
+  assert.deepEqual(await run({ uuid }, { player: uuid }), { player: uuid });
+  assert.equal(await run({ uuid, name: 'Steve' }, undefined), null);
 });
 
 test('dispatcher: presence snapshot wakes waiting ops too (link-up after restart)', async () => {

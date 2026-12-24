@@ -28,6 +28,12 @@ export interface OpCatalogEntry {
    */
   requiresFeature?: string;
   /**
+   * The mod finds the player of this op by the id alone. So an op with an id goes out without the
+   * name: jars before bifrost-lib `ops-by-id` also take whoever has that name now. Not for the
+   * quest progress ops, which need the name on those jars.
+   */
+  targetById?: boolean;
+  /**
    * Only Yggdrasil itself creates ops of this type (the player sync runner). The generic
    * `POST /:server/ops` route refuses them with a 400.
    */
@@ -323,6 +329,7 @@ export const OPS_CATALOG: Record<string, OpCatalogEntry> = {
   inspect_inventory: {
     params: z.object({}).strict(),
     serverGlobal: false,
+    targetById: true,
     risk: 'safe',
     description: 'Display-ready item list for an online player; offline target parks as waiting_player (offline read lands in phase 5).',
   },
@@ -338,6 +345,7 @@ export const OPS_CATALOG: Record<string, OpCatalogEntry> = {
       })
       .strict(),
     serverGlobal: false,
+    targetById: true,
     risk: 'reversible',
     requiresDryRunConfirm: true,
     description: 'Remove matching items from a player (dry-run plans; apply mutates + resyncs; exact-shortfall = no-op fail).',
@@ -353,6 +361,7 @@ export const OPS_CATALOG: Record<string, OpCatalogEntry> = {
       })
       .strict(),
     serverGlobal: false,
+    targetById: true,
     risk: 'reversible',
     description:
       "Give items to a player. `nbt` is the stack's tag as base64 binary NBT (from 1.20.5 the components compound). Queues for next login when offline.",
@@ -368,6 +377,7 @@ export const OPS_CATALOG: Record<string, OpCatalogEntry> = {
       })
       .strict(),
     serverGlobal: false,
+    targetById: true,
     risk: 'reversible',
     description:
       "Take exactly `count` of one item from an ONLINE player's main inventory, all or nothing. A stack matches on registry id, damage, and a tag equal to `nbt` (no `nbt` = no tag). `num` also pins the numeric id this backend uses. Result `{player, requested, taken, removed}`; a shortfall fails with code `not_applied` and takes nothing.",
@@ -382,6 +392,7 @@ export const OPS_CATALOG: Record<string, OpCatalogEntry> = {
       })
       .strict(),
     serverGlobal: false,
+    targetById: true,
     risk: 'reversible',
     requiresFeature: 'take_slot',
     description:
@@ -397,18 +408,21 @@ export const OPS_CATALOG: Record<string, OpCatalogEntry> = {
       })
       .strict(),
     serverGlobal: false,
+    targetById: true,
     risk: 'safe',
     description: 'Teleport a player to spawn (crash-rescue; no-portal path on legacy) or to a position in their current dim.',
   },
   heal: {
     params: z.object({}).strict(),
     serverGlobal: false,
+    targetById: true,
     risk: 'safe',
     description: 'Full health + food.',
   },
   set_gamemode: {
     params: z.object({ mode: z.enum(['survival', 'creative', 'adventure', 'spectator']) }).strict(),
     serverGlobal: false,
+    targetById: true,
     risk: 'confirm',
     description: 'Set a player gamemode (spectator rejected by 1.7.10 backends).',
   },
@@ -441,12 +455,14 @@ export const OPS_CATALOG: Record<string, OpCatalogEntry> = {
     requiresConfirm: true,
     params: z.object({}).strict(),
     serverGlobal: false,
+    targetById: true,
     risk: 'dangerous',
     description: 'Kick the player to a solo team (party owner → whole party force-disbanded; SU multi-member owner is refused). Transfer claims FIRST.',
   },
   claims_transfer: {
     params: z.object({ holdTeam: z.string().min(1).max(64).optional() }).strict(),
     serverGlobal: false,
+    targetById: true,
     risk: 'confirm',
     description: "Move every claim of the player's team to the server-owned hold team (default 'valhallamc', created on demand) keeping force-load state (D15).",
   },
@@ -454,6 +470,7 @@ export const OPS_CATALOG: Record<string, OpCatalogEntry> = {
     requiresConfirm: true,
     params: z.object({}).strict(),
     serverGlobal: false,
+    targetById: true,
     risk: 'dangerous',
     description: "Unclaim everything the player's team owns (prefer claims_transfer — no-grief default).",
   },
@@ -462,6 +479,7 @@ export const OPS_CATALOG: Record<string, OpCatalogEntry> = {
     autoSnapshot: true,
     params: z.object({}).strict(),
     serverGlobal: false,
+    targetById: true,
     risk: 'dangerous',
     description: 'Empty main+armor+offhand+ender inventory of an ONLINE player (account_reset snapshots first).',
   },
@@ -476,9 +494,10 @@ export const OPS_CATALOG: Record<string, OpCatalogEntry> = {
       })
       .strict(),
     serverGlobal: false,
+    targetById: true,
     risk: 'dangerous',
     description:
-      'Put a player back exactly as a snapshot had them — slot-exact, armor in armor slots, full NBT. mode=replace (default) overwrites the inventory; mode=fill only touches slots that are now empty; slots[] restricts it to specific slots (ender = 100+i). The gz blob is attached at dispatch; a pre-restore snapshot is auto-taken so it can be undone.',
+      'Put a player back exactly as a snapshot had them — slot-exact, armor in armor slots, full NBT. mode=replace (default) overwrites the inventory; mode=fill only touches slots that are now empty; slots[] restricts it to specific slots (ender = 100+i). The op goes to the uuid the snapshot was taken from. A target with another uuid, or with a name somebody else has today, is refused unless flags.snapshotOwner is the uuid of the snapshot. The gz blob is attached at dispatch; a pre-restore snapshot is auto-taken so it can be undone.',
   },
   profile_capture: {
     params: profileCaptureParams,
@@ -550,9 +569,10 @@ export function dryRunConfirmError(
   if (dry.type !== apply.type) return 'dry-run type differs from the apply type';
   if (dry.instanceKey !== apply.instanceKey) return 'dry-run ran against a different server';
   if (dry.flags?.dryRun !== true) return 'referenced op was not a dry-run';
-  // A name can belong to somebody else by now, so it counts only when one side has no uuid.
-  const key = dry.target?.uuid && apply.target?.uuid ? 'uuid' : 'name';
+  // A name can belong to somebody else by now, so it counts only when the dry run had no uuid.
+  const key = dry.target?.uuid ? 'uuid' : 'name';
   const wanted = apply.target?.[key]?.toLowerCase();
+  if (!wanted && key === 'uuid') return 'dry-run targeted a player by uuid, so the apply needs the same uuid';
   if (!wanted || dry.target?.[key]?.toLowerCase() !== wanted) return 'dry-run targeted a different player';
   if (dry.completedAt === null || now - new Date(dry.completedAt).getTime() >= DRY_RUN_CONFIRM_WINDOW_MS) {
     return 'dry-run is older than 15 min — re-run it';

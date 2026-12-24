@@ -318,6 +318,8 @@ export interface OpFlags {
   dryRun?: boolean;
   /** Caller confirmed a dangerous or out-of-budget op (requiresConfirm types, tier C profile captures). */
   confirm?: boolean;
+  /** restore_inventory: the uuid the snapshot was taken from. Lets it go to a target with another uuid. */
+  snapshotOwner?: string;
   /** Compound PARENT op (e.g. account_reset) — never wire-dispatched; children carry the work. */
   compound?: boolean;
 }
