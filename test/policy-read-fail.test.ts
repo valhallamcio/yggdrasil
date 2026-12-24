@@ -44,7 +44,7 @@ let docs: Map<string, Doc>;
 let servers: Servers;
 let policyDown: boolean;
 let serversDown: boolean;
-/** Policy keys whose read gets no answer. It ends only by the limit it was given, as in the driver. */
+/** Policy keys whose read gets no answer. It ends only by the signal it was given, as in the driver. */
 let hangingKeys: Set<string>;
 let serversHang: boolean;
 /** The database goes away right after the next policy write. */
@@ -55,23 +55,31 @@ let holdNext: ((read: { resolve: (doc: Doc | null) => void; reject: (err: Error)
 
 const down = (): Error => new Error('server selection timed out');
 
-function hang(timeoutMS: number | undefined): Promise<never> {
+interface ReadOptions {
+  signal?: AbortSignal;
+  timeoutMS?: number;
+}
+/** What the driver got with each policy read. */
+let policyOptions: ReadOptions[];
+
+function hang(signal: AbortSignal | undefined): Promise<never> {
   return new Promise((_, reject) => {
-    if (timeoutMS !== undefined) setTimeout(() => reject(new Error(`timed out after ${timeoutMS} ms`)), timeoutMS);
+    signal?.addEventListener('abort', () => reject(signal.reason));
   });
 }
 
 const fakePolicyDb = {
   collection: () => ({
     createIndex: async () => 'instanceKey_1',
-    findOne: async (q: { instanceKey: string }, opts?: { timeoutMS?: number }) => {
+    findOne: async (q: { instanceKey: string }, opts: ReadOptions = {}) => {
       policyReads++;
+      policyOptions.push(opts);
       const hold = holdNext;
       if (hold) {
         holdNext = null;
         return new Promise((resolve, reject) => hold({ resolve, reject }));
       }
-      if (hangingKeys.has(q.instanceKey)) return hang(opts?.timeoutMS);
+      if (hangingKeys.has(q.instanceKey)) return hang(opts.signal);
       if (policyDown) throw down();
       return docs.get(q.instanceKey) ?? null;
     },
@@ -218,6 +226,7 @@ beforeEach(() => {
   serversHang = false;
   downAfterWrite = false;
   policyReads = 0;
+  policyOptions = [];
   holdNext = null;
   put('arc', GRANT, ['mod-fix-a']);
   // Empties the cache of the servers, as a start of Yggdrasil does.
@@ -242,8 +251,8 @@ beforeEach(() => {
 beforeEach(async () => {
   await serverResolver.resolve('nobody');
   warns.length = 0;
-  serverResolver.setSource(async (timeoutMS) => {
-    if (serversHang) return hang(timeoutMS);
+  serverResolver.setSource(async (signal) => {
+    if (serversHang) return hang(signal);
     if (serversDown) throw down();
     return servers;
   });
@@ -635,14 +644,21 @@ test('a read of the servers that hangs fails after 15 s, and the retry goes on',
   assert.deepEqual(s.acks.map((a) => a.accepted), [true]);
 });
 
-test('the driver gets the limit for a read of the servers from the link, and none from the other callers', async () => {
-  const limits: unknown[] = [];
-  const find = (_: object, opts: { timeoutMS?: number }) => ({ toArray: async () => (limits.push(opts.timeoutMS), servers) });
+test('the driver gets a signal with each read of the link, never timeoutMS, and none from the other callers', async () => {
+  const serverOptions: ReadOptions[] = [];
+  const find = (_: object, opts: ReadOptions) => ({ toArray: async () => (serverOptions.push(opts), servers) });
   mock.getter(ServersRepository.prototype as unknown as { servers: object }, 'servers', () => ({ find }));
   serverResolver.setSource(realSource);
-  assert.equal((await serverResolver.lookup('srv-arc')).instanceKey, 'arc');
+  assert.equal((await serverResolver.lookup('srv-o1')).instanceKey, 'onyx:srv-o1');
+  await getPolicy('onyx:srv-o1');
+  assert.deepEqual([serverOptions.length, policyOptions.length], [1, 2], 'the servers, the own doc and the tag doc');
   await new ServersRepository().findAllForSync();
-  assert.deepEqual(limits, [15_000, undefined]);
+  const other = serverOptions.pop()!;
+  assert.equal(other.signal, undefined);
+
+  await pass(60_000);
+  for (const opts of [...serverOptions, ...policyOptions]) assert.equal(opts.signal?.aborted, false, 'a finished read is not aborted later');
+  for (const opts of [other, ...serverOptions, ...policyOptions]) assert.equal('timeoutMS' in opts, false);
 });
 
 test('a read of the retry that hangs does not keep a later change from the server', async () => {

@@ -8,8 +8,22 @@ export interface AckRetry {
   timer: NodeJS.Timeout | null;
 }
 
-/** A read for a reg_ack that hangs counts as failed after this, so the retry goes on. */
-export const READ_LIMIT_MS = 15_000;
+const READ_LIMIT_MS = 15_000;
+
+/**
+ * Runs one read of the database. It fails when no answer came within {@link READ_LIMIT_MS}, so a read
+ * that hangs does not hold up the retry. Not `timeoutMS`: with that the driver repeats a read that the
+ * database refuses, without a pause, until the time is over.
+ */
+export async function limitedRead<T>(read: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const limit = new AbortController();
+  const timer = setTimeout(() => limit.abort(new Error(`no answer from the database within ${READ_LIMIT_MS} ms`)), READ_LIMIT_MS);
+  try {
+    return await read(limit.signal);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 const FIRST_PAUSE_MS = 1_000;
 const MAX_PAUSE_MS = 30_000;

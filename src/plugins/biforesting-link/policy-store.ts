@@ -1,7 +1,7 @@
 import type { Collection, Db } from 'mongodb';
 import { getDb } from '../../core/database/client.js';
 import { logger } from '../../core/logger/index.js';
-import { READ_LIMIT_MS } from './reg-ack-retry.js';
+import { limitedRead } from './reg-ack-retry.js';
 
 /**
  * Per-server link feature policy, keyed by instanceKey — the authoritative source for what a
@@ -145,10 +145,10 @@ function policyOf(doc: LinkPolicyDoc): Omit<LinkPolicyDoc, 'instanceKey'> {
 
 /** The key's own doc, else its tag doc. Null when neither exists. Throws on a DB problem and on a read that hangs. */
 async function findEffective(instanceKey: string): Promise<LinkPolicyDoc | null> {
-  const own = await policiesCol().findOne({ instanceKey }, { timeoutMS: READ_LIMIT_MS });
+  const own = await limitedRead((signal) => policiesCol().findOne({ instanceKey }, { signal }));
   if (own) return own;
   const parent = inheritedKey(instanceKey);
-  return parent ? policiesCol().findOne({ instanceKey: parent }, { timeoutMS: READ_LIMIT_MS }) : null;
+  return parent ? limitedRead((signal) => policiesCol().findOne({ instanceKey: parent }, { signal })) : null;
 }
 
 /** A policy and the key of the doc it came from: the key itself, its tag, or null for ZERO. */

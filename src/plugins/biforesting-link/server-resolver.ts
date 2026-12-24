@@ -1,6 +1,6 @@
 import { ServersRepository } from '../../domains/servers/servers.repository.js';
 import { logger } from '../../core/logger/index.js';
-import { READ_LIMIT_MS } from './reg-ack-retry.js';
+import { limitedRead } from './reg-ack-retry.js';
 import type { LinkIdentity } from './types.js';
 
 /**
@@ -58,7 +58,7 @@ class ServerResolver {
   private byGroup = new Map<string, ServerEntry[]>();
   private loadedAt = 0;
 
-  private source: ServerSource = (timeoutMS) => this.repo.findAllForSync(timeoutMS);
+  private source: ServerSource = (signal) => this.repo.findAllForSync(signal);
 
   /** Test seam: replace the server-doc source (unit tests run without Mongo). */
   setSource(source: ServerSource): void {
@@ -67,7 +67,7 @@ class ServerResolver {
   }
 
   private async refresh(): Promise<void> {
-    const servers = await this.source(READ_LIMIT_MS);
+    const servers = await limitedRead((signal) => this.source(signal));
     const byServerId = new Map<string, ServerEntry>();
     const tagGroups = new Map<string, string[]>();
     const byTag = new Map<string, ServerEntry[]>();

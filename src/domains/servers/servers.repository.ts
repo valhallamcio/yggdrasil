@@ -72,11 +72,11 @@ export class ServersRepository {
 
   /**
    * `group` and `instanceNumber` are Bifrost's instance-group fields; ungrouped servers lack them.
-   * With `timeoutMS` a read that hangs fails after it.
+   * An aborted `signal` ends the read with an error.
    */
-  async findAllForSync(timeoutMS?: number): Promise<ServerSyncRow[]> {
+  async findAllForSync(signal?: AbortSignal): Promise<ServerSyncRow[]> {
     return this.servers
-      .find({}, { projection: { _id: 1, tag: 1, serverId: 1, name: 1, group: 1, instanceNumber: 1 }, timeoutMS })
+      .find({}, { projection: { _id: 1, tag: 1, serverId: 1, name: 1, group: 1, instanceNumber: 1 }, signal })
       .toArray() as Promise<ServerSyncRow[]>;
   }
 
